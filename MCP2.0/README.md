@@ -602,12 +602,27 @@ MCP2.0/
 
 ## 9. Conectar como MCP en Claude, Cursor, Copilot, OpenCode, Windsurf...
 
-### Instalación, compilación y tests (requiere Node.js >= 22.5)
+### Opción rápida: instalar directamente desde GitHub (`npm` o `pnpm`, Node >= 22.5)
+
+El repositorio incluye `dist/` compilado con saltos de línea LF para funcionar directamente en Windows, macOS y Linux sin paso manual de compilación:
+
+```bash
+# Con pnpm:
+pnpm add -g github:adriancb2023/mcp2-core
+# O ejecución puntual sin instalar globalmente:
+pnpm dlx github:adriancb2023/mcp2-core --help
+
+# Con npm / npx:
+npm install -g github:adriancb2023/mcp2-core
+npx -y github:adriancb2023/mcp2-core --help
+```
+
+### Desarrollo local, compilación y tests
 
 ```bash
 npm install
 npm test
-npm link   # expone mcp2-server, mcp2-init, mcp2-connect y mcp2-embed globalmente
+npm link   # expone mcp2-core, mcp2-server, mcp2-init, mcp2-connect y mcp2-embed globalmente
 ```
 
 *(Opcional: para habilitar embeddings neuronales locales en CPU sin LLM instala `npm install @huggingface/transformers`.)*

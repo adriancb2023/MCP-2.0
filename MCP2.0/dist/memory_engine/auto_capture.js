@@ -1,0 +1,309 @@
+/** Passive document-to-memory auto-capture and inverse harness doc sync. */
+import fs from "node:fs";
+import path from "node:path";
+import YAML from "yaml";
+import { parseMarkdownSections } from "../docs_engine/md_patcher.js";
+import { atomicWriteText, resolveSafePath } from "../security.js";
+export const HARNESS_BLOCK_START = "<!-- mcp2:memory:start -->";
+export const HARNESS_BLOCK_END = "<!-- mcp2:memory:end -->";
+const KNOWN_JS_STACK = [
+    "react",
+    "next",
+    "vue",
+    "nuxt",
+    "svelte",
+    "typescript",
+    "vitest",
+    "jest",
+    "eslint",
+    "prettier",
+    "tailwindcss",
+    "express",
+    "fastify",
+    "hono",
+    "prisma",
+    "zod",
+];
+function escapeRegex(value) {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+function buildBoundedExcerpt(raw, maxChars = 4800) {
+    const clean = raw
+        .split(/\r?\n/)
+        .map((l) => l.trimEnd())
+        .filter((l) => l.trim().length > 0)
+        .join("\n")
+        .trim();
+    if (!clean)
+        return null;
+    return clean.length <= maxChars ? clean : `${clean.slice(0, maxChars - 3)}...`;
+}
+export class AutoCapture {
+    memory;
+    kb;
+    constructor(memory, kb) {
+        this.memory = memory;
+        this.kb = kb;
+    }
+    captureDocCreate(opts) {
+        const capturedIds = [];
+        if (opts.template === "adr") {
+            const title = String(opts.variables.title ?? "").trim();
+            const decision = String(opts.variables.decision ?? "").trim();
+            const context = String(opts.variables.context ?? "").trim();
+            const supersedes = opts.variables.supersedes;
+            const rawTags = Array.isArray(opts.variables.tags)
+                ? opts.variables.tags.map((t) => String(t))
+                : [];
+            if (title && decision) {
+                const res = this.memory.upsert({
+                    projectId: opts.projectId,
+                    kind: "structural_decision",
+                    title,
+                    summary: decision,
+                    details: context || null,
+                    supersedesId: typeof supersedes === "string" && supersedes.startsWith("mem_") ? supersedes : null,
+                    tags: [...rawTags, "adr", "architecture"],
+                    sourceFiles: [opts.relPath],
+                    projectRoot: path.resolve(opts.workspaceRoot),
+                });
+                capturedIds.push(res.id);
+            }
+            return capturedIds;
+        }
+        const lower = opts.relPath.toLowerCase();
+        if (lower.endsWith(".yaml") || lower.endsWith(".yml")) {
+            return this.captureFileUpdate({
+                workspaceRoot: opts.workspaceRoot,
+                projectId: opts.projectId,
+                relPath: opts.relPath,
+            });
+        }
+        if (lower.endsWith(".md") || lower.endsWith(".mdc")) {
+            return this.captureMarkdownMap(opts.workspaceRoot, opts.projectId, opts.relPath);
+        }
+        return capturedIds;
+    }
+    captureFileUpdate(opts) {
+        const lower = path.basename(opts.relPath).toLowerCase();
+        if (lower.endsWith(".yaml") || lower.endsWith(".yml")) {
+            const manifestIds = this.captureManifest(opts.workspaceRoot, opts.projectId, opts.relPath);
+            if (manifestIds.length > 0)
+                return manifestIds;
+            return this.captureYamlDocument(opts.workspaceRoot, opts.projectId, opts.relPath);
+        }
+        if (lower.endsWith(".md") || lower.endsWith(".mdc")) {
+            return this.captureMarkdownMap(opts.workspaceRoot, opts.projectId, opts.relPath);
+        }
+        return this.captureManifest(opts.workspaceRoot, opts.projectId, opts.relPath);
+    }
+    captureYamlDocument(workspaceRoot, projectId, relPath) {
+        const target = resolveSafePath(workspaceRoot, relPath);
+        if (!fs.existsSync(target))
+            return [];
+        let parsed;
+        try {
+            parsed = YAML.parse(fs.readFileSync(target, "utf8"));
+        }
+        catch {
+            return [];
+        }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+            return [];
+        const doc = parsed;
+        const topKeys = Object.keys(doc);
+        if (topKeys.length === 0)
+            return [];
+        const docKind = String(doc.kind ?? "").trim().toLowerCase();
+        const titleText = String(doc.title ?? doc.name ?? doc.description ?? "").trim();
+        const stem = path.basename(relPath, path.extname(relPath)).toLowerCase();
+        if (docKind === "adr" && titleText && doc.decision) {
+            const res = this.memory.upsert({
+                projectId,
+                kind: "structural_decision",
+                title: titleText,
+                summary: String(doc.decision).trim(),
+                details: doc.context ? String(doc.context).trim() : null,
+                tags: [
+                    ...(Array.isArray(doc.tags) ? doc.tags.map((t) => String(t)) : []),
+                    "adr",
+                    "yaml",
+                ],
+                sourceFiles: [relPath],
+                projectRoot: path.resolve(workspaceRoot),
+            });
+            return [res.id];
+        }
+        const summaryParts = [];
+        if (doc.summary)
+            summaryParts.push(String(doc.summary).trim());
+        if (doc.description && doc.description !== doc.summary) {
+            summaryParts.push(String(doc.description).trim());
+        }
+        if (doc.sections && typeof doc.sections === "object" && !Array.isArray(doc.sections)) {
+            const secKeys = Object.keys(doc.sections).slice(0, 12);
+            if (secKeys.length > 0) {
+                summaryParts.push(`Secciones en ${relPath}: ${secKeys.join(" | ")}`);
+            }
+        }
+        if (Array.isArray(doc.rules) && doc.rules.length > 0) {
+            summaryParts.push(`Reglas (${doc.rules.length}): ${doc.rules.slice(0, 3).map((r) => String(r)).join(" | ")}`);
+        }
+        if (summaryParts.length === 0) {
+            summaryParts.push(`Claves YAML en ${relPath}: ${topKeys.slice(0, 10).join(", ")}`);
+        }
+        const yamlDetails = buildBoundedExcerpt(YAML.stringify(doc, { indent: 2 }));
+        const res = this.memory.upsert({
+            projectId,
+            kind: "context",
+            title: titleText ? `YAML ${docKind || stem}: ${titleText}` : `YAML doc: ${relPath}`,
+            summary: summaryParts.join(" — ").slice(0, 260),
+            details: yamlDetails,
+            tags: ["yaml", "docs", ...(docKind ? [docKind] : []), stem],
+            sourceFiles: [relPath],
+            projectRoot: path.resolve(workspaceRoot),
+        });
+        return [res.id];
+    }
+    captureMarkdownMap(workspaceRoot, projectId, relPath) {
+        const target = resolveSafePath(workspaceRoot, relPath);
+        if (!fs.existsSync(target))
+            return [];
+        let text;
+        try {
+            text = fs.readFileSync(target, "utf8");
+        }
+        catch {
+            return [];
+        }
+        const cleanBody = text.trim();
+        if (!cleanBody)
+            return [];
+        const allSections = parseMarkdownSections(cleanBody.split(/\r?\n/));
+        const h1Title = allSections.find((s) => s.level === 1)?.title ?? null;
+        const allHeadings = allSections.map((s) => s.title);
+        const stem = path.basename(relPath, path.extname(relPath)).toLowerCase();
+        const summaryRaw = allHeadings.length > 0
+            ? `Secciones en ${relPath}: ${allHeadings.join(" | ")}`
+            : `${relPath}: ${cleanBody.replace(/\s+/g, " ")}`;
+        const detailsParts = [
+            ...(allHeadings.length > 0 ? [`Secciones: ${allHeadings.join(" | ")}`] : []),
+            buildBoundedExcerpt(cleanBody, 4500) ?? "",
+        ].filter(Boolean);
+        const res = this.memory.upsert({
+            projectId,
+            kind: "context",
+            title: h1Title ? `Doc ${stem}: ${h1Title}` : `Doc map: ${relPath}`,
+            summary: summaryRaw.slice(0, 260),
+            details: detailsParts.join("\n\n").slice(0, 4800) || null,
+            tags: ["docs", "markdown", stem],
+            sourceFiles: [relPath],
+            projectRoot: path.resolve(workspaceRoot),
+        });
+        return [res.id];
+    }
+    captureManifest(workspaceRoot, projectId, relPath) {
+        const target = resolveSafePath(workspaceRoot, relPath);
+        if (!fs.existsSync(target))
+            return [];
+        const name = path.basename(target).toLowerCase();
+        try {
+            if (["docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"].includes(name)) {
+                return this.extractCompose(target, workspaceRoot, projectId, relPath);
+            }
+            if (name === "package.json") {
+                return this.extractPackageJson(target, workspaceRoot, projectId, relPath);
+            }
+            if (name === "tsconfig.json" || name.startsWith(".eslintrc") || name.startsWith("eslint.config")) {
+                const res = this.kb.record({
+                    originProjectId: projectId,
+                    scope: "project",
+                    kind: "lint_rule",
+                    title: `Configuración de calidad/compilación en ${relPath}`,
+                    solution: `Revisar reglas activas declaradas en ${relPath}.`,
+                    tags: ["lint", "config", name],
+                });
+                return [res.id];
+            }
+        }
+        catch {
+            return [];
+        }
+        return [];
+    }
+    extractCompose(target, workspaceRoot, projectId, relPath) {
+        const parsed = YAML.parse(fs.readFileSync(target, "utf8"));
+        const services = parsed?.services;
+        if (!services || typeof services !== "object")
+            return [];
+        const svcSummaries = [];
+        for (const [svcName, cfg] of Object.entries(services).slice(0, 10)) {
+            const ports = Array.isArray(cfg?.ports) ? cfg.ports.map((p) => String(p)) : [];
+            const portStr = ports.length > 0 ? ` (${ports.join(", ")})` : "";
+            svcSummaries.push(`${svcName}${portStr}`);
+        }
+        if (svcSummaries.length === 0)
+            return [];
+        const res = this.memory.upsert({
+            projectId,
+            kind: "context",
+            title: `Servicios en ${relPath}`,
+            summary: `Servicios: ${svcSummaries.join(", ")}`,
+            tags: ["docker", "compose", "infra"],
+            sourceFiles: [relPath],
+            projectRoot: path.resolve(workspaceRoot),
+            projectStack: ["docker", "compose"],
+        });
+        return [res.id];
+    }
+    extractPackageJson(target, workspaceRoot, projectId, relPath) {
+        const data = JSON.parse(fs.readFileSync(target, "utf8"));
+        const deps = { ...(data.dependencies ?? {}), ...(data.devDependencies ?? {}) };
+        const detected = ["node", ...KNOWN_JS_STACK.filter((pkg) => pkg in deps)];
+        const scriptPairs = Object.entries(data.scripts ?? {})
+            .slice(0, 6)
+            .map(([k, v]) => `${k}=${String(v)}`);
+        let summary = `Stack Node/TS: ${detected.join(", ")}.`;
+        if (scriptPairs.length > 0) {
+            summary += ` Scripts: ${scriptPairs.join(", ")}.`;
+        }
+        const res = this.memory.upsert({
+            projectId,
+            kind: "context",
+            title: "Configuración Node/TS (package.json)",
+            summary,
+            tags: [...detected, "scripts"],
+            sourceFiles: [relPath],
+            projectRoot: path.resolve(workspaceRoot),
+            projectStack: detected,
+        });
+        return [res.id];
+    }
+    syncHarnessMemoryBlock(opts) {
+        const target = resolveSafePath(opts.workspaceRoot, opts.targetRelPath);
+        if (!fs.existsSync(target))
+            return null;
+        const summaryData = this.memory.getProjectSummary(opts.projectId);
+        const entries = summaryData.entries
+            .filter((e) => ["business_decision", "structural_decision", "convention"].includes(String(e.kind)))
+            .slice(0, opts.maxItems ?? 8);
+        const lines = [HARNESS_BLOCK_START, "## Memoria Activa del Proyecto (auto-sincronizada)"];
+        if (entries.length === 0) {
+            lines.push("- Sin decisiones activas registradas todavía.");
+        }
+        else {
+            for (const item of entries) {
+                lines.push(`- **[${String(item.kind)}] ${String(item.title)}:** ${String(item.summary)}`);
+            }
+        }
+        lines.push(HARNESS_BLOCK_END);
+        const block = lines.join("\n");
+        const existing = fs.readFileSync(target, "utf8");
+        const pattern = new RegExp(`${escapeRegex(HARNESS_BLOCK_START)}[\\s\\S]*?${escapeRegex(HARNESS_BLOCK_END)}`);
+        const updated = pattern.test(existing)
+            ? existing.replace(pattern, block)
+            : `${existing.trimEnd()}${existing.trim() ? "\n\n" : ""}${block}\n`;
+        atomicWriteText(target, updated);
+        return { path: opts.targetRelPath, synced_entries: entries.length };
+    }
+}

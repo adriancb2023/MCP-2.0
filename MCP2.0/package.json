@@ -15,6 +15,7 @@
     }
   },
   "bin": {
+    "mcp2-core": "./dist/cli.js",
     "mcp2-server": "./dist/cli.js",
     "mcp2-init": "./dist/bootstrap.js",
     "mcp2-connect": "./dist/bootstrap.js",
@@ -25,7 +26,8 @@
     "templates",
     "skills",
     "scripts",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
@@ -34,6 +36,15 @@
     "test": "npm run build && npm run build:tests && node --test dist-test/tests/*.test.js",
     "prepublishOnly": "npm test"
   },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/adriancb2023/mcp2-core.git"
+  },
+  "homepage": "https://github.com/adriancb2023/mcp2-core#readme",
+  "bugs": {
+    "url": "https://github.com/adriancb2023/mcp2-core/issues"
+  },
+  "author": "Adrian Cruz Barranco",
   "keywords": [
     "mcp",
     "model-context-protocol",

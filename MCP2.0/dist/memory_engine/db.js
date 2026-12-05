@@ -1,0 +1,462 @@
+/** Node.js built-in SQLite WAL database manager with FTS5 triggers and helpers. */
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { DEFAULT_BLOCKED_PATHS, getHarnessPreset, isManagedOutputExtension, MANAGED_OUTPUT_EXTENSIONS, normalizeExtList, normalizePathPatternList, } from "../file_policy.js";
+export const SCHEMA_VERSION = 5;
+const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS schema_meta (
+    version INTEGER PRIMARY KEY,
+    applied_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    root_path TEXT,
+    stack_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS memory_entries (
+    id TEXT PRIMARY KEY,
+    project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN (
+        'context', 'business_decision', 'structural_decision', 'convention'
+    )),
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    details TEXT,
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'superseded', 'deprecated')),
+    supersedes_id TEXT REFERENCES memory_entries(id) ON DELETE SET NULL,
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    source_files_json TEXT NOT NULL DEFAULT '[]',
+    dedup_hash TEXT UNIQUE,
+    hit_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS code_knowledge (
+    id TEXT PRIMARY KEY,
+    origin_project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+    scope TEXT NOT NULL DEFAULT 'global' CHECK (scope IN ('global', 'project')),
+    kind TEXT NOT NULL CHECK (kind IN (
+        'error_fix', 'test_pattern', 'lint_rule', 'antipattern', 'snippet_recipe'
+    )),
+    language TEXT,
+    framework TEXT,
+    severity TEXT NOT NULL DEFAULT 'medium'
+        CHECK (severity IN ('low', 'medium', 'high', 'critical')),
+    title TEXT NOT NULL,
+    symptom TEXT,
+    root_cause TEXT,
+    solution TEXT NOT NULL,
+    bad_example TEXT,
+    good_example TEXT,
+    verified_with TEXT,
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    dedup_hash TEXT UNIQUE,
+    times_reused INTEGER NOT NULL DEFAULT 0,
+    last_reused_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_links (
+    from_id TEXT NOT NULL,
+    to_id TEXT NOT NULL,
+    relation TEXT NOT NULL CHECK (relation IN (
+        'caused_by', 'solved_by', 'supersedes', 'relates_to', 'enforced_by'
+    )),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (from_id, to_id, relation)
+);
+
+CREATE TABLE IF NOT EXISTS workspace_prefs (
+    project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+    workspace_root TEXT NOT NULL,
+    harness_profile TEXT NOT NULL DEFAULT 'generic',
+    docs_dir TEXT NOT NULL DEFAULT 'docs',
+    managed_extensions_json TEXT NOT NULL DEFAULT '[".yaml",".yml",".md"]',
+    blocked_extensions_json TEXT NOT NULL DEFAULT '[]',
+    allowed_paths_json TEXT NOT NULL DEFAULT '[]',
+    blocked_paths_json TEXT NOT NULL DEFAULT '["package.json","package-lock.json","tsconfig.json",".env",".env.*"]',
+    preferred_format TEXT DEFAULT 'yaml+md',
+    auto_capture INTEGER NOT NULL DEFAULT 1,
+    configured INTEGER NOT NULL DEFAULT 0,
+    configured_at TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS embeddings (
+    entry_id TEXT NOT NULL,
+    source_table TEXT NOT NULL CHECK (source_table IN ('memory_entries', 'code_knowledge')),
+    model_name TEXT NOT NULL,
+    dims INTEGER NOT NULL,
+    vector_blob BLOB NOT NULL,
+    content_hash TEXT NOT NULL,
+    embedded_at TEXT NOT NULL,
+    PRIMARY KEY (entry_id, model_name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_memory_project_kind
+    ON memory_entries(project_id, kind, status);
+CREATE INDEX IF NOT EXISTS idx_knowledge_filters
+    ON code_knowledge(scope, kind, language, framework);
+CREATE INDEX IF NOT EXISTS idx_embeddings_source
+    ON embeddings(source_table, model_name);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+    entry_id UNINDEXED,
+    title,
+    summary,
+    details,
+    tags,
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS code_knowledge_fts USING fts5(
+    entry_id UNINDEXED,
+    title,
+    symptom,
+    root_cause,
+    solution,
+    language,
+    framework,
+    tags,
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_memory_ai AFTER INSERT ON memory_entries BEGIN
+    INSERT INTO memory_fts (entry_id, title, summary, details, tags)
+    VALUES (NEW.id, NEW.title, NEW.summary, COALESCE(NEW.details, ''), NEW.tags_json);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_memory_au AFTER UPDATE ON memory_entries BEGIN
+    DELETE FROM memory_fts WHERE entry_id = OLD.id;
+    INSERT INTO memory_fts (entry_id, title, summary, details, tags)
+    VALUES (NEW.id, NEW.title, NEW.summary, COALESCE(NEW.details, ''), NEW.tags_json);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_memory_ad AFTER DELETE ON memory_entries BEGIN
+    DELETE FROM memory_fts WHERE entry_id = OLD.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_ck_ai AFTER INSERT ON code_knowledge BEGIN
+    INSERT INTO code_knowledge_fts (
+        entry_id, title, symptom, root_cause, solution, language, framework, tags
+    )
+    VALUES (
+        NEW.id,
+        NEW.title,
+        COALESCE(NEW.symptom, ''),
+        COALESCE(NEW.root_cause, ''),
+        NEW.solution,
+        COALESCE(NEW.language, ''),
+        COALESCE(NEW.framework, ''),
+        NEW.tags_json
+    );
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_ck_au AFTER UPDATE ON code_knowledge BEGIN
+    DELETE FROM code_knowledge_fts WHERE entry_id = OLD.id;
+    INSERT INTO code_knowledge_fts (
+        entry_id, title, symptom, root_cause, solution, language, framework, tags
+    )
+    VALUES (
+        NEW.id,
+        NEW.title,
+        COALESCE(NEW.symptom, ''),
+        COALESCE(NEW.root_cause, ''),
+        NEW.solution,
+        COALESCE(NEW.language, ''),
+        COALESCE(NEW.framework, ''),
+        NEW.tags_json
+    );
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_ck_ad AFTER DELETE ON code_knowledge BEGIN
+    DELETE FROM code_knowledge_fts WHERE entry_id = OLD.id;
+END;
+
+CREATE TABLE IF NOT EXISTS global_rules (
+    id TEXT PRIMARY KEY,
+    rule_key TEXT UNIQUE,
+    category TEXT NOT NULL DEFAULT 'general'
+        CHECK (category IN ('general', 'coding', 'docs', 'workflow', 'security', 'harness')),
+    title TEXT NOT NULL,
+    instruction TEXT NOT NULL,
+    applies_to_harnesses_json TEXT NOT NULL DEFAULT '["*"]',
+    applies_to_extensions_json TEXT NOT NULL DEFAULT '["*"]',
+    enforcement TEXT NOT NULL DEFAULT 'guideline'
+        CHECK (enforcement IN ('required', 'guideline', 'prefer')),
+    priority INTEGER NOT NULL DEFAULT 100,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    dedup_hash TEXT UNIQUE,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_global_rules_filter
+    ON global_rules(enabled, category, priority);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS global_rules_fts USING fts5(
+    entry_id UNINDEXED,
+    rule_key,
+    title,
+    instruction,
+    tags,
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_gr_ai AFTER INSERT ON global_rules BEGIN
+    INSERT INTO global_rules_fts (entry_id, rule_key, title, instruction, tags)
+    VALUES (NEW.id, COALESCE(NEW.rule_key, ''), NEW.title, NEW.instruction, NEW.tags_json);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_gr_au AFTER UPDATE ON global_rules BEGIN
+    DELETE FROM global_rules_fts WHERE entry_id = OLD.id;
+    INSERT INTO global_rules_fts (entry_id, rule_key, title, instruction, tags)
+    VALUES (NEW.id, COALESCE(NEW.rule_key, ''), NEW.title, NEW.instruction, NEW.tags_json);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_gr_ad AFTER DELETE ON global_rules BEGIN
+    DELETE FROM global_rules_fts WHERE entry_id = OLD.id;
+END;
+`;
+export function utcNow() {
+    return new Date().toISOString();
+}
+export function newId(prefix) {
+    return `${prefix}_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+}
+export function normalizeText(value) {
+    if (!value)
+        return "";
+    return value.trim().toLowerCase().replace(/\s+/g, " ");
+}
+export function computeHash(...parts) {
+    const joined = parts.map((p) => normalizeText(p)).join("|");
+    return crypto.createHash("sha256").update(joined, "utf8").digest("hex");
+}
+export function normalizeTags(tags) {
+    if (!tags || tags.length === 0)
+        return [];
+    const seen = new Set();
+    const cleaned = [];
+    for (const tag of tags) {
+        const item = tag.trim().toLowerCase();
+        if (item && !seen.has(item)) {
+            seen.add(item);
+            cleaned.push(item);
+        }
+    }
+    return cleaned;
+}
+export function dumpJson(data) {
+    return JSON.stringify(data);
+}
+export function loadJsonList(raw) {
+    if (!raw)
+        return [];
+    try {
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed.map((x) => String(x)) : [];
+    }
+    catch {
+        return [];
+    }
+}
+export class Database {
+    dbPath;
+    conn;
+    constructor(dbPath) {
+        this.dbPath = path.resolve(dbPath);
+        fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
+        this.conn = new DatabaseSync(this.dbPath);
+        this.conn.exec("PRAGMA journal_mode = WAL;");
+        this.conn.exec("PRAGMA busy_timeout = 5000;");
+        this.conn.exec("PRAGMA foreign_keys = ON;");
+        this.initSchema();
+    }
+    initSchema() {
+        this.conn.exec(SCHEMA_SQL);
+        this.migrateWorkspacePrefsColumns();
+        const row = this.conn.prepare("SELECT MAX(version) AS v FROM schema_meta").get();
+        const current = row?.v ?? 0;
+        if (current < 5) {
+            this.migrateWorkspacePrefsToYamlAndMd(current);
+        }
+        if (current < SCHEMA_VERSION) {
+            this.conn
+                .prepare("INSERT OR REPLACE INTO schema_meta (version, applied_at) VALUES (?, ?)")
+                .run(SCHEMA_VERSION, utcNow());
+        }
+    }
+    migrateWorkspacePrefsToYamlAndMd(fromVersion) {
+        const rows = this.conn
+            .prepare("SELECT project_id, managed_extensions_json, blocked_extensions_json, preferred_format FROM workspace_prefs")
+            .all();
+        const update = this.conn.prepare(`UPDATE workspace_prefs
+       SET managed_extensions_json = ?,
+           blocked_extensions_json = ?,
+           preferred_format = ?
+       WHERE project_id = ?`);
+        for (const r of rows) {
+            const currentManaged = normalizeExtList(loadJsonList(r.managed_extensions_json)).filter(isManagedOutputExtension);
+            const currentBlocked = normalizeExtList(loadJsonList(r.blocked_extensions_json));
+            const wasDefaultYamlOnly = currentManaged.length === 2 &&
+                currentManaged.includes(".yaml") &&
+                currentManaged.includes(".yml") &&
+                !currentBlocked.includes(".md");
+            const nextManaged = currentManaged.length === 0 || (fromVersion >= 4 && wasDefaultYamlOnly)
+                ? [...MANAGED_OUTPUT_EXTENSIONS]
+                : currentManaged;
+            const nextBlocked = currentBlocked.filter((e) => e !== ".json" && e !== ".mdc" && e !== ".markdown");
+            const nextPref = !r.preferred_format || r.preferred_format === "yaml" ? "yaml+md" : r.preferred_format;
+            update.run(dumpJson(nextManaged), dumpJson(nextBlocked), nextPref, r.project_id);
+        }
+    }
+    migrateWorkspacePrefsColumns() {
+        const cols = new Set(this.conn.prepare("PRAGMA table_info(workspace_prefs)").all().map((c) => c.name));
+        const additions = [
+            ["blocked_extensions_json", "TEXT NOT NULL DEFAULT '[]'"],
+            ["allowed_paths_json", "TEXT NOT NULL DEFAULT '[]'"],
+            [
+                "blocked_paths_json",
+                `TEXT NOT NULL DEFAULT '${JSON.stringify(DEFAULT_BLOCKED_PATHS).replace(/'/g, "''")}'`,
+            ],
+            ["preferred_format", "TEXT"],
+        ];
+        for (const [col, def] of additions) {
+            if (!cols.has(col)) {
+                this.conn.exec(`ALTER TABLE workspace_prefs ADD COLUMN ${col} ${def};`);
+            }
+        }
+    }
+    transaction(fn) {
+        this.conn.exec("BEGIN IMMEDIATE;");
+        try {
+            const result = fn();
+            this.conn.exec("COMMIT;");
+            return result;
+        }
+        catch (err) {
+            try {
+                this.conn.exec("ROLLBACK;");
+            }
+            catch {
+                // ignore rollback failure if already aborted
+            }
+            throw err;
+        }
+    }
+    ensureProject(projectId, opts = {}) {
+        const now = utcNow();
+        const existing = this.conn
+            .prepare("SELECT id, stack_json FROM projects WHERE id = ?")
+            .get(projectId);
+        if (existing) {
+            if (opts.stack !== undefined || opts.rootPath !== undefined || opts.name !== undefined) {
+                const mergedStack = loadJsonList(existing.stack_json);
+                for (const item of normalizeTags(opts.stack)) {
+                    if (!mergedStack.includes(item))
+                        mergedStack.push(item);
+                }
+                this.conn
+                    .prepare(`UPDATE projects
+             SET name = COALESCE(?, name),
+                 root_path = COALESCE(?, root_path),
+                 stack_json = ?,
+                 updated_at = ?
+             WHERE id = ?`)
+                    .run(opts.name ?? null, opts.rootPath ?? null, dumpJson(mergedStack), now, projectId);
+            }
+            return existing.id;
+        }
+        this.conn
+            .prepare(`INSERT INTO projects (id, name, root_path, stack_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)`)
+            .run(projectId, opts.name ?? projectId, opts.rootPath ?? null, dumpJson(normalizeTags(opts.stack)), now, now);
+        return projectId;
+    }
+    getWorkspacePrefs(projectId) {
+        const row = this.conn
+            .prepare("SELECT * FROM workspace_prefs WHERE project_id = ?")
+            .get(projectId);
+        if (!row)
+            return null;
+        const profile = String(row.harness_profile ?? "generic");
+        const preset = getHarnessPreset(profile);
+        return {
+            project_id: row.project_id,
+            workspace_root: row.workspace_root,
+            harness_profile: profile,
+            docs_dir: row.docs_dir,
+            managed_extensions: loadJsonList(row.managed_extensions_json),
+            blocked_extensions: loadJsonList(row.blocked_extensions_json),
+            allowed_paths: loadJsonList(row.allowed_paths_json),
+            blocked_paths: loadJsonList(row.blocked_paths_json),
+            preferred_format: row.preferred_format ?? preset.preferred_format,
+            auto_capture: Boolean(row.auto_capture),
+            configured: Boolean(row.configured),
+            configured_at: row.configured_at ?? null,
+            updated_at: row.updated_at,
+        };
+    }
+    upsertWorkspacePrefs(opts) {
+        const now = utcNow();
+        const existing = this.getWorkspacePrefs(opts.projectId);
+        const harnessProfile = opts.harnessProfile ?? existing?.harness_profile ?? "generic";
+        const preset = getHarnessPreset(harnessProfile);
+        const docsDir = opts.docsDir ?? existing?.docs_dir ?? "docs";
+        const managedExts = opts.managedExtensions
+            ? normalizeExtList(opts.managedExtensions)
+            : (existing?.managed_extensions ?? [...preset.managed_extensions]);
+        const blockedExts = opts.blockedExtensions
+            ? normalizeExtList(opts.blockedExtensions)
+            : (existing?.blocked_extensions ?? [...preset.blocked_extensions]);
+        const allowedPaths = opts.allowedPaths
+            ? normalizePathPatternList(opts.allowedPaths)
+            : (existing?.allowed_paths ?? [...preset.allowed_paths]);
+        const blockedPaths = opts.blockedPaths
+            ? normalizePathPatternList(opts.blockedPaths)
+            : (existing?.blocked_paths ?? [...preset.blocked_paths]);
+        const preferredFormat = opts.preferredFormat !== undefined
+            ? opts.preferredFormat
+            : (existing?.preferred_format ?? preset.preferred_format);
+        const autoCapture = opts.autoCapture ?? existing?.auto_capture ?? true;
+        const configured = opts.configured ?? existing?.configured ?? false;
+        const configuredAt = configured
+            ? (existing?.configured_at ?? now)
+            : null;
+        this.conn
+            .prepare(`INSERT INTO workspace_prefs (
+           project_id, workspace_root, harness_profile, docs_dir,
+           managed_extensions_json, blocked_extensions_json, allowed_paths_json,
+           blocked_paths_json, preferred_format, auto_capture, configured, configured_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(project_id) DO UPDATE SET
+           workspace_root = excluded.workspace_root,
+           harness_profile = excluded.harness_profile,
+           docs_dir = excluded.docs_dir,
+           managed_extensions_json = excluded.managed_extensions_json,
+           blocked_extensions_json = excluded.blocked_extensions_json,
+           allowed_paths_json = excluded.allowed_paths_json,
+           blocked_paths_json = excluded.blocked_paths_json,
+           preferred_format = excluded.preferred_format,
+           auto_capture = excluded.auto_capture,
+           configured = excluded.configured,
+           configured_at = COALESCE(workspace_prefs.configured_at, excluded.configured_at),
+           updated_at = excluded.updated_at`)
+            .run(opts.projectId, opts.workspaceRoot, harnessProfile, docsDir, dumpJson(managedExts), dumpJson(blockedExts), dumpJson(allowedPaths), dumpJson(blockedPaths), preferredFormat, autoCapture ? 1 : 0, configured ? 1 : 0, configuredAt, now);
+        return this.getWorkspacePrefs(opts.projectId);
+    }
+    close() {
+        this.conn.close();
+    }
+}

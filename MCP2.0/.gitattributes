@@ -1,0 +1,12 @@
+* text=auto eol=lf
+dist/** text eol=lf
+scripts/** text eol=lf
+*.ts text eol=lf
+*.js text eol=lf
+*.mjs text eol=lf
+*.d.ts text eol=lf
+*.eta text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf

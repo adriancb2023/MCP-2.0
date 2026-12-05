@@ -1,0 +1,1142 @@
+/** MCP 2.0 server factory (`mcp2-core`) using @modelcontextprotocol/server v2 + Skills. */
+import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { McpServer, ResourceTemplate } from "@modelcontextprotocol/server";
+import { loadSkills } from "@modelcontextprotocol/server/ext/skills/node";
+import { z } from "zod";
+import { bootstrapWorkspace, ensureProjectBootstrapped, scanWorkspaceStack, } from "./bootstrap.js";
+import { deriveProjectId, isLikelySystemOrHomeDir, loadSettings, } from "./config.js";
+import { patchMarkdownSection } from "./docs_engine/md_patcher.js";
+import { patchYamlFromMarkdownSection, toYamlTargetPath } from "./docs_engine/md_to_yaml.js";
+import { TemplateEngine } from "./docs_engine/templates.js";
+import { patchYamlFile } from "./docs_engine/yaml_patcher.js";
+import { extractFilePolicy, getHarnessPreset, normalizeHarnessProfile, resolveDocWritePolicy, validateManagedExtensions, } from "./file_policy.js";
+import { applyHarnessConfigs } from "./harness_adapters.js";
+import { AutoCapture } from "./memory_engine/auto_capture.js";
+import { CodeKnowledgeBase } from "./memory_engine/code_kb.js";
+import { Database } from "./memory_engine/db.js";
+import { countPendingEmbeddings, queryVectorsLazily } from "./memory_engine/embedders.js";
+import { MemoryExporter } from "./memory_engine/exporter.js";
+import { HybridSearchEngine } from "./memory_engine/hybrid_search.js";
+import { GlobalRulesStore } from "./memory_engine/global_rules.js";
+import { MemoryStore } from "./memory_engine/memory_store.js";
+import { describeKnowledgeSchema } from "./memory_engine/schema_info.js";
+export const CAPABILITIES_CATALOG = [
+    { op: "doc.create", args: "template? | content?, path (.yaml|.yml|.md; .json/.mdc -> .yaml), vars?, overwrite?" },
+    { op: "yaml.patch", args: "path (.yaml|.yml; .json/.mdc/.md -> .yaml), changes[{action,key,value?,unique?}], validate_schema?" },
+    { op: "md.section", args: "path (.md keeps Markdown; .yaml/.yml patches YAML section), section, content, mode?, level?" },
+    { op: "json.patch", args: "path (.json -> auto-converted to .yaml), changes[{action,key,value?,unique?}], validate_schema?" },
+    {
+        op: "memory.upsert",
+        args: "kind, title, summary, project_id?, details?, tags?, source_files?",
+    },
+    { op: "memory.supersede", args: "old_id, title, summary, kind?, tags?" },
+    { op: "memory.link", args: "from_id, to_id, relation (caused_by|solved_by|supersedes|relates_to|enforced_by)" },
+    {
+        op: "rule.upsert",
+        args: "title, instruction, rule_key?, category?, enforcement?, priority?, applies_to_harnesses?, applies_to_extensions?, enabled?, tags?",
+    },
+    { op: "rule.toggle", args: "id | rule_key, enabled" },
+    { op: "rule.delete", args: "id | rule_key" },
+    {
+        op: "knowledge.record",
+        args: "kind, title, solution, scope?, language?, framework?, severity?, symptom?, root_cause?, verified_with?, tags?",
+    },
+    { op: "knowledge.bump", args: "id" },
+    { op: "memory.export_docs", args: "path, dataset?, project_id?, fmt?" },
+    {
+        op: "workspace.configure",
+        args: "docs_dir?, managed_extensions?, blocked_extensions?, allowed_paths?, blocked_paths?, preferred_format?, apply_preset?, sync_rules?, auto_capture?, harness_profile?",
+    },
+    { op: "workspace.bootstrap", args: "harness?, project_id?, npx_package?" },
+    { op: "knowledge.reindex_embeddings", args: "provider?, model?, force?, wait?" },
+];
+const HARNESS_SYNC_TARGETS = [
+    ".cursor/rules/mcp2-memory.mdc",
+    "CLAUDE.md",
+    ".github/copilot-instructions.md",
+    "AGENTS.md",
+];
+const WORKSPACE_REQUIRED_OPS = new Set([
+    "doc.create",
+    "yaml.patch",
+    "json.patch",
+    "md.section",
+    "memory.export_docs",
+    "workspace.configure",
+    "workspace.bootstrap",
+]);
+/** Wrap optional Zod schemas so generated JSON Schema omits union/null types while accepting null at runtime. */
+const optionalString = () => z.preprocess((v) => (v === null ? undefined : v), z.string().optional());
+const optionalStringArray = () => z.preprocess((v) => (v === null ? undefined : v), z.array(z.string()).optional());
+function uriToExistingDir(rawUri) {
+    if (!rawUri.toLowerCase().startsWith("file://"))
+        return null;
+    try {
+        const fsPath = path.resolve(fileURLToPath(rawUri));
+        return fs.existsSync(fsPath) && fs.statSync(fsPath).isDirectory() ? fsPath : null;
+    }
+    catch {
+        return null;
+    }
+}
+export async function createContext(overrides = {}) {
+    const settings = loadSettings(overrides);
+    const db = new Database(settings.dbPath);
+    const memory = new MemoryStore(db);
+    const kb = new CodeKnowledgeBase(db);
+    const rules = new GlobalRulesStore(db);
+    const templates = new TemplateEngine(settings.templatesDir, settings.customTemplatesDir);
+    const exporter = new MemoryExporter(db, templates);
+    const autoCapture = new AutoCapture(memory, kb);
+    const searchEngine = new HybridSearchEngine(db, {
+        vectorSearchFn: (conn, target, query, limit) => queryVectorsLazily(conn, {
+            dbPath: db.dbPath,
+            target,
+            query,
+            limit,
+            provider: settings.embedProvider,
+            modelName: settings.embedModel,
+        }),
+        maxLimit: settings.maxSearchLimit,
+    });
+    let skillsCatalog = null;
+    if (fs.existsSync(settings.skillsDir)) {
+        skillsCatalog = await loadSkills(settings.skillsDir);
+    }
+    return {
+        settings,
+        db,
+        memory,
+        kb,
+        rules,
+        templates,
+        exporter,
+        autoCapture,
+        searchEngine,
+        skillsCatalog,
+    };
+}
+function resolveDocPath(rawPath, docsDir) {
+    if (rawPath.startsWith("@docs/")) {
+        const cleanDocs = docsDir === "." ? "" : docsDir.replace(/\/+$/, "");
+        const suffix = rawPath.slice("@docs/".length).replace(/^\/+/, "");
+        return cleanDocs ? `${cleanDocs}/${suffix}` : suffix;
+    }
+    return rawPath;
+}
+function guardFilePolicy(relPath, prefs, opName) {
+    const policy = extractFilePolicy(prefs);
+    const verdict = resolveDocWritePolicy(relPath, policy);
+    if (verdict.allowed) {
+        return { verdict, blocked: null };
+    }
+    return {
+        verdict,
+        blocked: {
+            op: opName,
+            status: "blocked",
+            path: relPath,
+            rule: verdict.rule,
+            reason: verdict.reason,
+            file_policy: policy,
+        },
+    };
+}
+function maybeAutoCapture(ctx, item, wsRoot, pid, dryRun, autoCaptureEnabled, res, docMeta) {
+    if (dryRun || !autoCaptureEnabled || item.auto_capture === false)
+        return res;
+    const targetPid = String(item.project_id ?? pid);
+    const captured = docMeta
+        ? ctx.autoCapture.captureDocCreate({
+            workspaceRoot: wsRoot,
+            projectId: targetPid,
+            relPath: String(res.path),
+            template: docMeta.template,
+            variables: docMeta.variables,
+        })
+        : ctx.autoCapture.captureFileUpdate({
+            workspaceRoot: wsRoot,
+            projectId: targetPid,
+            relPath: String(res.path),
+        });
+    if (captured.length > 0) {
+        res.captured_memory_ids = captured;
+    }
+    return res;
+}
+function runOp(ctx, item, wsRoot, pid, prefs, extraTemplateDirs, dryRun) {
+    const opName = String(item.op ?? "").trim();
+    const docsDir = String(prefs.docs_dir ?? "docs");
+    const autoCaptureEnabled = Boolean(prefs.auto_capture ?? true);
+    if (WORKSPACE_REQUIRED_OPS.has(opName) && !wsRoot) {
+        if (opName === "workspace.bootstrap" && String(item.scope ?? "project") === "global") {
+            // Global client setup (e.g. Claude Desktop, ~/.cursor/mcp.json) does not need an open repo.
+        }
+        else {
+            throw new Error(`Operation ${JSON.stringify(opName)} requires an active workspace directory. ` +
+                "Pass `workspace_root` in execute(), open a folder in your IDE (MCP roots), or set MCP2_DEFAULT_WORKSPACE.");
+        }
+    }
+    switch (opName) {
+        case "doc.create": {
+            const targetPath = resolveDocPath(String(item.path ?? ""), docsDir);
+            const { verdict, blocked } = guardFilePolicy(targetPath, prefs, "doc.create");
+            if (blocked)
+                return blocked;
+            const template = String(item.template ?? "");
+            const variables = item.vars ?? {};
+            const res = ctx.templates.createFile({
+                workspaceRoot: wsRoot,
+                path: targetPath,
+                template: template || undefined,
+                content: typeof item.content === "string" ? item.content : undefined,
+                vars: variables,
+                extraDirs: extraTemplateDirs,
+                overwrite: Boolean(item.overwrite ?? false),
+                dryRun,
+            });
+            if (verdict.convertedFrom && !res.converted_from) {
+                res.converted_from = verdict.convertedFrom;
+                res.conversion = verdict.conversion;
+            }
+            return maybeAutoCapture(ctx, item, wsRoot, pid ?? deriveProjectId(wsRoot), dryRun, autoCaptureEnabled, res, { template, variables });
+        }
+        case "yaml.patch": {
+            const targetPath = resolveDocPath(String(item.path ?? ""), docsDir);
+            const { yamlPath, convertedFrom: mdOrJsonSrc, conversion: yamlConv } = toYamlTargetPath(targetPath);
+            const preCheck = guardFilePolicy(targetPath, prefs, "yaml.patch");
+            if (preCheck.blocked && (preCheck.verdict.rule === "blocked_paths" || preCheck.verdict.rule === "yaml_or_md_only")) {
+                return preCheck.blocked;
+            }
+            const { verdict, blocked } = guardFilePolicy(yamlPath, prefs, "yaml.patch");
+            if (blocked)
+                return blocked;
+            const legacySourcePath = mdOrJsonSrc ?? preCheck.verdict.convertedFrom ?? verdict.convertedFrom ?? null;
+            const res = patchYamlFile({
+                workspaceRoot: wsRoot,
+                path: verdict.outputPath,
+                legacySourcePath,
+                changes: item.changes ?? [],
+                createIfMissing: item.create_if_missing !== false,
+                validateSchema: item.validate_schema ?? null,
+                dryRun,
+            });
+            if (mdOrJsonSrc && !res.converted_from) {
+                res.converted_from = mdOrJsonSrc;
+                res.conversion = yamlConv;
+            }
+            return maybeAutoCapture(ctx, item, wsRoot, pid ?? deriveProjectId(wsRoot), dryRun, autoCaptureEnabled, res);
+        }
+        case "json.patch": {
+            const targetPath = resolveDocPath(String(item.path ?? ""), docsDir);
+            const { verdict, blocked } = guardFilePolicy(targetPath, prefs, "json.patch");
+            if (blocked)
+                return blocked;
+            const { yamlPath } = toYamlTargetPath(verdict.outputPath);
+            const yamlCheck = guardFilePolicy(yamlPath, prefs, "json.patch");
+            if (yamlCheck.blocked)
+                return yamlCheck.blocked;
+            const res = patchYamlFile({
+                workspaceRoot: wsRoot,
+                path: yamlCheck.verdict.outputPath,
+                legacySourcePath: verdict.convertedFrom ?? targetPath,
+                changes: item.changes ?? [],
+                createIfMissing: item.create_if_missing !== false,
+                validateSchema: item.validate_schema ?? null,
+                dryRun,
+            });
+            return maybeAutoCapture(ctx, item, wsRoot, pid ?? deriveProjectId(wsRoot), dryRun, autoCaptureEnabled, res);
+        }
+        case "md.section": {
+            const targetPath = resolveDocPath(String(item.path ?? ""), docsDir);
+            const { verdict, blocked } = guardFilePolicy(targetPath, prefs, "md.section");
+            if (blocked)
+                return blocked;
+            const res = verdict.outputFormat === "yaml"
+                ? patchYamlFromMarkdownSection({
+                    workspaceRoot: wsRoot,
+                    yamlPath: verdict.outputPath,
+                    legacySourcePath: verdict.convertedFrom ?? null,
+                    section: String(item.section ?? ""),
+                    content: String(item.content ?? ""),
+                    mode: String(item.mode ?? "upsert"),
+                    createIfMissing: item.create_if_missing !== false,
+                    dryRun,
+                })
+                : patchMarkdownSection({
+                    workspaceRoot: wsRoot,
+                    path: verdict.outputPath,
+                    section: String(item.section ?? ""),
+                    content: String(item.content ?? ""),
+                    mode: String(item.mode ?? "upsert"),
+                    level: typeof item.level === "number" ? item.level : undefined,
+                    createIfMissing: item.create_if_missing !== false,
+                    dryRun,
+                });
+            if (verdict.convertedFrom && !res.converted_from) {
+                res.converted_from = verdict.convertedFrom;
+                res.conversion = verdict.conversion;
+            }
+            return maybeAutoCapture(ctx, item, wsRoot, pid ?? deriveProjectId(wsRoot), dryRun, autoCaptureEnabled, res);
+        }
+        case "memory.upsert": {
+            if (dryRun) {
+                return { op: "memory.upsert", status: "dry_run", title: item.title };
+            }
+            const scope = item.scope;
+            const resolvedPid = scope === "global" ? null : (item.project_id ?? pid ?? null);
+            const res = ctx.memory.upsert({
+                projectId: resolvedPid,
+                kind: String(item.kind ?? ""),
+                title: String(item.title ?? ""),
+                summary: String(item.summary ?? ""),
+                details: item.details ?? null,
+                status: String(item.status ?? "active"),
+                supersedesId: item.supersedes_id ?? null,
+                tags: item.tags ?? null,
+                sourceFiles: item.source_files ?? null,
+                projectRoot: resolvedPid && wsRoot ? wsRoot : null,
+            });
+            return { op: "memory.upsert", status: "ok", ...res };
+        }
+        case "memory.supersede": {
+            if (dryRun) {
+                return { op: "memory.supersede", status: "dry_run", old_id: item.old_id };
+            }
+            const explicitPid = item.project_id;
+            const res = ctx.memory.supersede({
+                oldId: String(item.old_id ?? ""),
+                title: String(item.title ?? ""),
+                summary: String(item.summary ?? ""),
+                kind: item.kind ?? null,
+                projectId: explicitPid !== undefined ? explicitPid : pid ?? undefined,
+                details: item.details ?? null,
+                tags: item.tags ?? null,
+                sourceFiles: item.source_files ?? null,
+            });
+            return { op: "memory.supersede", status: "ok", ...res };
+        }
+        case "memory.link": {
+            if (dryRun) {
+                return { op: "memory.link", status: "dry_run" };
+            }
+            const res = ctx.memory.link(String(item.from_id ?? ""), String(item.to_id ?? ""), String(item.relation ?? ""));
+            return { op: "memory.link", status: "ok", ...res };
+        }
+        case "knowledge.record": {
+            if (dryRun) {
+                return { op: "knowledge.record", status: "dry_run", title: item.title };
+            }
+            const res = ctx.kb.record({
+                kind: String(item.kind ?? ""),
+                title: String(item.title ?? ""),
+                solution: String(item.solution ?? ""),
+                scope: String(item.scope ?? "global"),
+                originProjectId: item.origin_project_id ?? pid ?? null,
+                language: item.language ?? null,
+                framework: item.framework ?? null,
+                severity: String(item.severity ?? "medium"),
+                symptom: item.symptom ?? null,
+                rootCause: item.root_cause ?? null,
+                badExample: item.bad_example ?? null,
+                goodExample: item.good_example ?? null,
+                verifiedWith: item.verified_with ?? null,
+                tags: item.tags ?? null,
+            });
+            return { op: "knowledge.record", status: "ok", ...res };
+        }
+        case "knowledge.bump": {
+            if (dryRun) {
+                return { op: "knowledge.bump", status: "dry_run", id: item.id };
+            }
+            const res = ctx.kb.bump(String(item.id ?? ""));
+            return { op: "knowledge.bump", status: "ok", ...res };
+        }
+        case "memory.export_docs": {
+            const targetPath = resolveDocPath(String(item.path ?? ""), docsDir);
+            const { verdict, blocked } = guardFilePolicy(targetPath, prefs, "memory.export_docs");
+            if (blocked)
+                return blocked;
+            const res = ctx.exporter.exportDocs({
+                workspaceRoot: wsRoot,
+                path: verdict.outputPath,
+                dataset: String(item.dataset ?? "decisions"),
+                projectId: item.project_id === undefined ? pid : item.project_id,
+                fmt: item.fmt !== undefined ? String(item.fmt) : verdict.outputFormat,
+                dryRun,
+            });
+            if (verdict.convertedFrom && !res.converted_from) {
+                res.converted_from = verdict.convertedFrom;
+                res.conversion = verdict.conversion;
+            }
+            return res;
+        }
+        case "workspace.configure": {
+            if (dryRun) {
+                return { op: "workspace.configure", status: "dry_run", project_id: pid };
+            }
+            const targetPid = String(item.project_id ?? pid ?? deriveProjectId(wsRoot));
+            const requestedHarness = item.harness_profile !== undefined
+                ? normalizeHarnessProfile(String(item.harness_profile))
+                : undefined;
+            const preset = requestedHarness ? getHarnessPreset(requestedHarness) : null;
+            const usePreset = Boolean(item.apply_preset && preset);
+            const managedExtensions = Array.isArray(item.managed_extensions)
+                ? validateManagedExtensions(item.managed_extensions.map((x) => String(x)))
+                : usePreset
+                    ? preset.managed_extensions
+                    : undefined;
+            const blockedExtensions = Array.isArray(item.blocked_extensions)
+                ? item.blocked_extensions.map((x) => String(x))
+                : usePreset
+                    ? preset.blocked_extensions
+                    : undefined;
+            const allowedPaths = Array.isArray(item.allowed_paths)
+                ? item.allowed_paths.map((x) => String(x))
+                : usePreset
+                    ? preset.allowed_paths
+                    : undefined;
+            const blockedPaths = Array.isArray(item.blocked_paths)
+                ? item.blocked_paths.map((x) => String(x))
+                : usePreset
+                    ? preset.blocked_paths
+                    : undefined;
+            const updatedPrefs = ctx.db.upsertWorkspacePrefs({
+                projectId: targetPid,
+                workspaceRoot: wsRoot,
+                harnessProfile: requestedHarness,
+                docsDir: item.docs_dir,
+                managedExtensions,
+                blockedExtensions,
+                allowedPaths,
+                blockedPaths,
+                preferredFormat: item.preferred_format !== undefined
+                    ? item.preferred_format
+                    : usePreset
+                        ? preset.preferred_format
+                        : undefined,
+                autoCapture: typeof item.auto_capture === "boolean" ? item.auto_capture : undefined,
+                configured: true,
+            });
+            const activePolicy = extractFilePolicy(updatedPrefs);
+            let syncedFiles;
+            if (item.sync_rules) {
+                const syncRes = applyHarnessConfigs({
+                    workspaceRoot: wsRoot,
+                    serverPackageRoot: ctx.settings.packageRoot,
+                    dbPath: ctx.db.dbPath,
+                    projectId: targetPid,
+                    harness: String(item.sync_harness ?? "auto"),
+                    scope: "project",
+                    filePolicy: activePolicy,
+                });
+                syncedFiles = syncRes.generated_files;
+            }
+            return {
+                op: "workspace.configure",
+                status: "ok",
+                prefs: updatedPrefs,
+                file_policy: activePolicy,
+                preset_notes: getHarnessPreset(activePolicy.harness_profile).format_notes,
+                ...(syncedFiles ? { synced_harness_files: syncedFiles } : {}),
+            };
+        }
+        case "rule.upsert": {
+            if (dryRun) {
+                return { op: "rule.upsert", status: "dry_run", title: item.title };
+            }
+            const res = ctx.rules.upsert({
+                ruleKey: item.rule_key ?? null,
+                category: item.category ?? "general",
+                title: String(item.title ?? ""),
+                instruction: String(item.instruction ?? ""),
+                appliesToHarnesses: Array.isArray(item.applies_to_harnesses)
+                    ? item.applies_to_harnesses.map((x) => String(x))
+                    : null,
+                appliesToExtensions: Array.isArray(item.applies_to_extensions)
+                    ? item.applies_to_extensions.map((x) => String(x))
+                    : null,
+                enforcement: item.enforcement ?? "guideline",
+                priority: typeof item.priority === "number" ? item.priority : undefined,
+                enabled: typeof item.enabled === "boolean" ? item.enabled : true,
+                tags: Array.isArray(item.tags) ? item.tags.map((x) => String(x)) : null,
+            });
+            return { op: "rule.upsert", status: "ok", ...res };
+        }
+        case "rule.toggle": {
+            const keyOrId = String(item.id ?? item.rule_key ?? "");
+            if (dryRun) {
+                return { op: "rule.toggle", status: "dry_run", target: keyOrId, enabled: Boolean(item.enabled) };
+            }
+            const res = ctx.rules.toggle(keyOrId, Boolean(item.enabled));
+            return { op: "rule.toggle", status: "ok", ...res };
+        }
+        case "rule.delete": {
+            const keyOrId = String(item.id ?? item.rule_key ?? "");
+            if (dryRun) {
+                return { op: "rule.delete", status: "dry_run", target: keyOrId };
+            }
+            const res = ctx.rules.remove(keyOrId);
+            return { op: "rule.delete", status: "ok", ...res };
+        }
+        case "workspace.bootstrap":
+            return bootstrapWorkspace({
+                db: ctx.db,
+                memory: ctx.memory,
+                workspaceRoot: wsRoot ?? ctx.settings.defaultWorkspace,
+                serverPackageRoot: ctx.settings.packageRoot,
+                projectId: item.project_id ?? pid ?? undefined,
+                harness: String(item.harness ?? "auto"),
+                scope: item.scope ?? "project",
+                portable: typeof item.portable === "boolean" ? item.portable : undefined,
+                npxPackage: item.npx_package ?? ctx.settings.npxPackage,
+                dryRun,
+            });
+        case "knowledge.reindex_embeddings":
+            return runReindexOp(ctx, item, dryRun);
+        default:
+            throw new Error(`Unsupported execute operation: ${JSON.stringify(opName)}`);
+    }
+}
+function runReindexOp(ctx, item, dryRun) {
+    const rawProvider = String(item.provider ?? ctx.settings.embedProvider).trim().toLowerCase();
+    const provider = rawProvider === "transformers" ? "transformers" : "tfidf";
+    const defaultModel = provider === "tfidf" ? "tfidf-hash-512" : ctx.settings.embedModel;
+    const model = String(item.model ?? defaultModel);
+    const pending = countPendingEmbeddings(ctx.db, model);
+    if (dryRun) {
+        return {
+            op: "knowledge.reindex_embeddings",
+            status: "dry_run",
+            provider,
+            model,
+            pending_count: pending,
+        };
+    }
+    const cliJsPath = path.join(ctx.settings.packageRoot, "dist", "memory_engine", "embed_cli.js");
+    const args = [
+        cliJsPath,
+        "sync",
+        "--db",
+        ctx.db.dbPath,
+        "--provider",
+        provider,
+        "--model",
+        model,
+    ];
+    if (item.force)
+        args.push("--force");
+    if (item.wait) {
+        const proc = spawnSync(process.execPath, args, {
+            encoding: "utf8",
+            timeout: 120_000,
+            windowsHide: true,
+        });
+        if (proc.status !== 0) {
+            throw new Error(`Embedding sync failed: ${proc.stderr || proc.stdout}`);
+        }
+        const stats = proc.stdout.trim()
+            ? JSON.parse(proc.stdout)
+            : {};
+        return { op: "knowledge.reindex_embeddings", status: "ok", ...stats };
+    }
+    const child = spawn(process.execPath, args, {
+        detached: true,
+        stdio: "ignore",
+        windowsHide: true,
+    });
+    child.unref();
+    return {
+        op: "knowledge.reindex_embeddings",
+        status: "started",
+        pid: child.pid ?? null,
+        provider,
+        model,
+        pending_count: pending,
+    };
+}
+export function createMcpServer(ctx) {
+    const server = new McpServer({
+        name: "mcp2-core",
+        title: "MCP 2.0 Core (Token-Saver Docs & Memory)",
+        version: "0.1.0",
+    }, {
+        capabilities: {
+            tools: {},
+            resources: {},
+            prompts: {},
+        },
+        instructions: "Use `search` before debugging errors, scanning configs, or authoring docs from scratch. " +
+            "Use `execute` (batch `ops[]`) for files (`doc.create`, `md.section`, `yaml.patch`, `json.patch`): " +
+            "`mcp2-core` only writes `.yaml`/`.yml` and `.md` on disk (`.json`/`.mdc` inputs convert to `.yaml`). " +
+            "Pass `workspace_root` if your client does not expose MCP roots.",
+    });
+    if (ctx.skillsCatalog) {
+        ctx.skillsCatalog.attach(server);
+    }
+    let cachedRoots = null;
+    try {
+        server.server.setNotificationHandler("notifications/roots/list_changed", async () => {
+            cachedRoots = null;
+        });
+    }
+    catch {
+        // Ignore on transports/protocol eras that disallow notification handlers.
+    }
+    const getClientRoots = async () => {
+        if (cachedRoots !== null)
+            return cachedRoots;
+        const caps = server.server.getClientCapabilities();
+        if (!caps?.roots) {
+            cachedRoots = [];
+            return cachedRoots;
+        }
+        try {
+            const res = await server.server.listRoots(undefined, {
+                signal: AbortSignal.timeout(1500),
+            });
+            const dirs = [];
+            for (const r of res?.roots ?? []) {
+                const dir = uriToExistingDir(String(r.uri ?? ""));
+                if (dir && !dirs.includes(dir))
+                    dirs.push(dir);
+            }
+            cachedRoots = dirs;
+            return dirs;
+        }
+        catch {
+            cachedRoots = [];
+            return [];
+        }
+    };
+    const resolveSessionWorkspace = async (opts) => {
+        const roots = await getClientRoots();
+        if (opts.explicitWorkspaceRoot && opts.explicitWorkspaceRoot.trim()) {
+            return {
+                workspaceRoot: path.resolve(opts.explicitWorkspaceRoot.trim()),
+                source: "arg",
+                roots,
+            };
+        }
+        if (ctx.settings.hasExplicitWorkspace) {
+            return {
+                workspaceRoot: ctx.settings.defaultWorkspace,
+                source: "env",
+                roots,
+            };
+        }
+        if (roots.length > 0) {
+            let chosen = roots[0];
+            if (opts.projectIdHint) {
+                const matched = roots.find((r) => deriveProjectId(r) === opts.projectIdHint);
+                if (matched) {
+                    chosen = matched;
+                }
+                else {
+                    const dbProj = ctx.db.conn
+                        .prepare("SELECT root_path FROM projects WHERE id = ?")
+                        .get(opts.projectIdHint);
+                    if (dbProj?.root_path) {
+                        const normDb = path.resolve(dbProj.root_path).toLowerCase();
+                        const rootMatch = roots.find((r) => path.resolve(r).toLowerCase() === normDb);
+                        if (rootMatch)
+                            chosen = rootMatch;
+                    }
+                }
+            }
+            return { workspaceRoot: chosen, source: "mcp_roots", roots };
+        }
+        if (!isLikelySystemOrHomeDir(ctx.settings.defaultWorkspace)) {
+            return { workspaceRoot: ctx.settings.defaultWorkspace, source: "cwd", roots };
+        }
+        if (opts.projectIdHint) {
+            const dbProj = ctx.db.conn
+                .prepare("SELECT root_path FROM projects WHERE id = ?")
+                .get(opts.projectIdHint);
+            if (dbProj?.root_path &&
+                fs.existsSync(dbProj.root_path) &&
+                !isLikelySystemOrHomeDir(dbProj.root_path)) {
+                return { workspaceRoot: path.resolve(dbProj.root_path), source: "db_project", roots };
+            }
+        }
+        return { workspaceRoot: null, source: "unbound", roots };
+    };
+    server.registerTool("search", {
+        title: "Search Memory & Knowledge",
+        description: "Compact query across project/business/architecture memory, cross-project code knowledge, " +
+            "templates, known projects, or execute capabilities.",
+        annotations: {
+            readOnlyHint: true,
+            destructiveHint: false,
+            idempotentHint: true,
+            openWorldHint: false,
+        },
+        inputSchema: z.object({
+            target: z
+                .enum([
+                "memory",
+                "code_knowledge",
+                "rules",
+                "all",
+                "capabilities",
+                "templates",
+                "projects",
+                "policy",
+                "schema",
+            ])
+                .default("all"),
+            query: z.string().default(""),
+            project_id: optionalString(),
+            workspace_root: optionalString(),
+            kinds: optionalStringArray(),
+            language: optionalString(),
+            framework: optionalString(),
+            tags: optionalStringArray(),
+            scope: z.enum(["all", "global", "project"]).default("all"),
+            status: z.enum(["active", "all"]).default("active"),
+            mode: z.enum(["auto", "fts", "hybrid", "semantic"]).default("auto"),
+            detail_level: z.enum(["compact", "full"]).default("compact"),
+            include_links: z.boolean().default(false),
+            limit: z.number().int().min(1).max(30).default(5),
+        }),
+    }, async (args) => {
+        const wsRes = await resolveSessionWorkspace({
+            explicitWorkspaceRoot: args.workspace_root ?? null,
+            projectIdHint: args.project_id ?? null,
+        });
+        const boot = wsRes.workspaceRoot
+            ? ensureProjectBootstrapped(ctx.db, ctx.memory, wsRes.workspaceRoot, args.project_id ?? null)
+            : null;
+        const scan = wsRes.workspaceRoot ? scanWorkspaceStack(wsRes.workspaceRoot) : null;
+        let payload;
+        const activePolicy = boot?.prefs ? extractFilePolicy(boot.prefs) : null;
+        if (args.target === "templates") {
+            const q = args.query.trim().toLowerCase();
+            let items = ctx.templates.catalog(scan?.template_dirs ?? []);
+            if (q) {
+                items = items.filter((t) => String(t.template).toLowerCase().includes(q) ||
+                    String(t.description).toLowerCase().includes(q));
+            }
+            if (activePolicy) {
+                const preset = getHarnessPreset(activePolicy.harness_profile);
+                items = items.map((t) => {
+                    const ext = String(t.ext ?? ".md").toLowerCase();
+                    const allowedByPolicy = !activePolicy.blocked_extensions.includes(ext) &&
+                        (activePolicy.managed_extensions.length === 0 ||
+                            activePolicy.managed_extensions.includes(ext));
+                    const harnesses = Array.isArray(t.harnesses) ? t.harnesses : [];
+                    const recommended = harnesses.includes(activePolicy.harness_profile) ||
+                        preset.recommended_templates.includes(String(t.template));
+                    return {
+                        ...t,
+                        allowed_by_policy: allowedByPolicy,
+                        recommended_for_harness: recommended,
+                    };
+                });
+                if (!q) {
+                    items.sort((a, b) => Number(Boolean(b.allowed_by_policy)) - Number(Boolean(a.allowed_by_policy)) ||
+                        Number(Boolean(b.recommended_for_harness)) -
+                            Number(Boolean(a.recommended_for_harness)));
+                }
+            }
+            payload = {
+                templates: items.slice(0, Math.max(1, Math.min(args.limit, ctx.settings.maxSearchLimit))),
+                total_available: items.length,
+                ...(activePolicy ? { file_policy: activePolicy } : {}),
+            };
+        }
+        else if (args.target === "policy") {
+            const harnessForRules = activePolicy?.harness_profile ?? (args.framework ?? null);
+            const applicableRules = ctx.rules.list({
+                harness: harnessForRules,
+                enabledOnly: true,
+                detailLevel: args.detail_level,
+                includeLinks: args.include_links,
+                limit: 15,
+            });
+            if (activePolicy) {
+                const preset = getHarnessPreset(activePolicy.harness_profile);
+                payload = {
+                    configured: Boolean(boot?.prefs.configured),
+                    file_policy: activePolicy,
+                    preset_notes: preset.format_notes,
+                    recommended_templates: preset.recommended_templates,
+                    ...(applicableRules.length > 0 ? { active_global_rules: applicableRules } : {}),
+                };
+            }
+            else {
+                const preset = getHarnessPreset(args.language ?? "generic");
+                payload = {
+                    configured: false,
+                    workspace_status: "unbound",
+                    default_preset: preset,
+                    ...(applicableRules.length > 0 ? { active_global_rules: applicableRules } : {}),
+                };
+            }
+        }
+        else if (args.target === "rules") {
+            const rules = ctx.rules.list({
+                query: args.query,
+                categories: args.kinds ?? null,
+                harness: args.scope === "global"
+                    ? null
+                    : (args.framework ?? activePolicy?.harness_profile ?? null),
+                extension: args.language ?? null,
+                tags: args.tags ?? null,
+                enabledOnly: args.status !== "all",
+                detailLevel: args.detail_level,
+                includeLinks: args.include_links,
+                limit: args.limit,
+            });
+            payload = {
+                global_rules: rules,
+                total: rules.length,
+            };
+        }
+        else if (args.target === "schema") {
+            payload = describeKnowledgeSchema(ctx.db);
+        }
+        else if (args.target === "capabilities") {
+            const q = args.query.trim().toLowerCase();
+            let items = CAPABILITIES_CATALOG;
+            if (q) {
+                items = items.filter((c) => c.op.toLowerCase().includes(q) || c.args.toLowerCase().includes(q));
+            }
+            payload = { capabilities: items };
+        }
+        else if (args.target === "projects") {
+            const idx = ctx.memory.getIndex();
+            const q = args.query.trim().toLowerCase();
+            let projects = idx.projects ?? [];
+            if (q) {
+                projects = projects.filter((p) => String(p.id ?? "").toLowerCase().includes(q) ||
+                    String(p.name ?? "").toLowerCase().includes(q) ||
+                    String(p.root_path ?? "").toLowerCase().includes(q));
+            }
+            payload = {
+                projects: projects.slice(0, Math.max(1, Math.min(args.limit, 25))),
+                active_workspace: wsRes.workspaceRoot,
+                workspace_source: wsRes.source,
+            };
+        }
+        else {
+            const effectiveSearchPid = args.project_id ?? (args.scope === "project" ? boot?.projectId ?? null : null);
+            payload = ctx.searchEngine.search({
+                target: args.target,
+                query: args.query,
+                projectId: effectiveSearchPid,
+                kinds: args.kinds ?? null,
+                language: args.language ?? null,
+                framework: args.framework ?? null,
+                tags: args.tags ?? null,
+                scope: args.scope,
+                status: args.status,
+                mode: args.mode,
+                detailLevel: args.detail_level,
+                includeLinks: args.include_links,
+                limit: args.limit,
+            });
+            if (args.target === "all") {
+                const matchingRules = ctx.rules.list({
+                    query: args.query,
+                    harness: activePolicy?.harness_profile ?? null,
+                    tags: args.tags ?? null,
+                    enabledOnly: args.status !== "all",
+                    detailLevel: args.detail_level,
+                    includeLinks: args.include_links,
+                    limit: Math.min(args.limit, 5),
+                });
+                if (matchingRules.length > 0) {
+                    payload.global_rules = matchingRules;
+                }
+            }
+        }
+        if (boot?.projectId) {
+            payload.active_project_id = boot.projectId;
+            payload.workspace_source = wsRes.source;
+        }
+        if (boot?.onboarding && args.target !== "schema") {
+            payload.onboarding = boot.onboarding;
+        }
+        else if (!wsRes.workspaceRoot &&
+            args.target !== "projects" &&
+            args.target !== "schema" &&
+            args.target !== "rules") {
+            const idx = ctx.memory.getIndex();
+            const known = (idx.projects ?? [])
+                .slice(0, 8)
+                .map((p) => ({ id: p.id, name: p.name }));
+            payload.workspace_status = "unbound";
+            if (known.length > 0)
+                payload.known_projects = known;
+            payload.workspace_hint =
+                "No project folder open (no MCP roots / non-project cwd). Pass `workspace_root` or `project_id` to target a project.";
+        }
+        return {
+            content: [{ type: "text", text: JSON.stringify(payload) }],
+        };
+    });
+    server.registerTool("execute", {
+        title: "Execute Batch Operations",
+        description: "Execute batched operations (`doc.create`, `md.section`, `yaml.patch`, `json.patch` writing only `.yaml`/`.yml` and `.md`), " +
+            "project memory, global rules, code knowledge links, harness config, or embeddings reindex. " +
+            "Call search(target='capabilities') for full op schemas.",
+        annotations: {
+            readOnlyHint: false,
+            destructiveHint: false,
+            idempotentHint: false,
+            openWorldHint: false,
+        },
+        inputSchema: z.object({
+            ops: z
+                .array(z.looseObject({
+                op: z
+                    .string()
+                    .describe("doc.create | yaml.patch | md.section | json.patch | memory.upsert | " +
+                    "memory.supersede | memory.link | knowledge.record | knowledge.bump | " +
+                    "rule.upsert | rule.toggle | rule.delete | " +
+                    "memory.export_docs | workspace.configure | workspace.bootstrap | knowledge.reindex_embeddings"),
+            }))
+                .min(1),
+            workspace_root: optionalString(),
+            dry_run: z.boolean().default(false),
+        }),
+    }, async (args) => {
+        if (args.ops.length > ctx.settings.maxBatchOps) {
+            throw new Error(`Batch size ${args.ops.length} exceeds MCP2_MAX_BATCH_OPS=${ctx.settings.maxBatchOps}.`);
+        }
+        const firstProjectHint = args.ops
+            .map((item) => item.project_id)
+            .find((v) => typeof v === "string" && v.trim().length > 0) ?? null;
+        const wsRes = await resolveSessionWorkspace({
+            explicitWorkspaceRoot: args.workspace_root ?? null,
+            projectIdHint: firstProjectHint,
+        });
+        const wsRoot = wsRes.workspaceRoot;
+        const dryRun = Boolean(args.dry_run);
+        const boot = wsRoot
+            ? ensureProjectBootstrapped(ctx.db, ctx.memory, wsRoot, firstProjectHint)
+            : null;
+        const projectId = boot?.projectId ?? firstProjectHint ?? null;
+        const seededEntries = boot?.seededEntries ?? [];
+        let prefs = boot?.prefs ?? {};
+        const onboarding = boot?.onboarding ?? null;
+        const scan = wsRoot ? scanWorkspaceStack(wsRoot) : null;
+        const results = [];
+        let shouldSyncHarness = false;
+        let configuredInBatch = false;
+        for (const item of args.ops) {
+            const opName = String(item.op ?? "").trim();
+            const res = runOp(ctx, item, wsRoot, projectId, prefs, scan?.template_dirs ?? [], dryRun);
+            if (["memory.upsert", "memory.supersede", "knowledge.record"].includes(opName)) {
+                shouldSyncHarness = true;
+            }
+            if (opName === "workspace.configure" && !dryRun) {
+                configuredInBatch = true;
+                if (res.prefs && typeof res.prefs === "object") {
+                    prefs = res.prefs;
+                }
+            }
+            results.push(res);
+        }
+        if (shouldSyncHarness && ctx.settings.autoSyncHarnessDocs && !dryRun && wsRoot && projectId) {
+            for (const rel of HARNESS_SYNC_TARGETS) {
+                if (fs.existsSync(path.join(wsRoot, rel))) {
+                    ctx.autoCapture.syncHarnessMemoryBlock({
+                        workspaceRoot: wsRoot,
+                        projectId,
+                        targetRelPath: rel,
+                    });
+                }
+            }
+        }
+        const blockedCount = results.filter((r) => r.status === "blocked").length;
+        const payload = {
+            project_id: projectId,
+            workspace_source: wsRes.source,
+            results,
+        };
+        if (blockedCount > 0) {
+            payload.policy_blocked_count = blockedCount;
+        }
+        if (seededEntries.length > 0) {
+            payload.bootstrapped_entries = seededEntries;
+        }
+        if (onboarding && !configuredInBatch) {
+            payload.onboarding = onboarding;
+        }
+        return {
+            content: [{ type: "text", text: JSON.stringify(payload) }],
+            ...(blockedCount > 0 ? { isError: true } : {}),
+        };
+    });
+    server.registerResource("memory-index", "memory://index", {
+        description: "Compact index of projects, active decisions, and top reusable knowledge.",
+        mimeType: "application/json",
+    }, async (uri) => ({
+        contents: [
+            {
+                uri: uri.href,
+                mimeType: "application/json",
+                text: JSON.stringify(ctx.memory.getIndex()),
+            },
+        ],
+    }));
+    server.registerResource("memory-project", new ResourceTemplate("memory://project/{project_id}", {
+        list: async () => {
+            const rows = ctx.db.conn
+                .prepare("SELECT id, name FROM projects ORDER BY updated_at DESC LIMIT 25")
+                .all();
+            return {
+                resources: rows.map((r) => ({
+                    uri: `memory://project/${encodeURIComponent(r.id)}`,
+                    name: `Memory: ${r.name} (${r.id})`,
+                    description: `Active context, decisions, and workspace prefs for ${r.name}`,
+                    mimeType: "application/json",
+                })),
+            };
+        },
+    }), {
+        description: "Active context, decisions, and workspace preferences for a specific project.",
+        mimeType: "application/json",
+    }, async (uri, variables) => {
+        const pid = decodeURIComponent(String(variables.project_id ?? ""));
+        const summary = ctx.memory.getProjectSummary(pid);
+        const prefs = ctx.db.getWorkspacePrefs(pid);
+        return {
+            contents: [
+                {
+                    uri: uri.href,
+                    mimeType: "application/json",
+                    text: JSON.stringify({ ...summary, workspace_prefs: prefs }),
+                },
+            ],
+        };
+    });
+    server.registerResource("templates-catalog", "templates://catalog", {
+        description: "Available Eta templates (render `.yaml`/`.yml` natively or `.md` documentation).",
+        mimeType: "application/json",
+    }, async (uri) => ({
+        contents: [
+            {
+                uri: uri.href,
+                mimeType: "application/json",
+                text: JSON.stringify({ templates: ctx.templates.catalog() }),
+            },
+        ],
+    }));
+    server.registerResource("memory-rules", "memory://rules", {
+        description: "Project-independent global rules applied across all repositories and harnesses.",
+        mimeType: "application/json",
+    }, async (uri) => ({
+        contents: [
+            {
+                uri: uri.href,
+                mimeType: "application/json",
+                text: JSON.stringify({
+                    global_rules: ctx.rules.list({ enabledOnly: true, limit: 50 }),
+                }),
+            },
+        ],
+    }));
+    server.registerResource("memory-schema", "memory://schema", {
+        description: "SQLite tables, foreign keys, knowledge_links graph relations, and per-harness taxonomy.",
+        mimeType: "application/json",
+    }, async (uri) => ({
+        contents: [
+            {
+                uri: uri.href,
+                mimeType: "application/json",
+                text: JSON.stringify(describeKnowledgeSchema(ctx.db)),
+            },
+        ],
+    }));
+    server.registerPrompt("context", {
+        title: "Load Project & Error Context",
+        description: "Load active project decisions, stack, and relevant code knowledge via mcp2-core.",
+        argsSchema: {
+            topic: z.string().optional(),
+            project_id: z.string().optional(),
+        },
+    }, async ({ topic, project_id }) => ({
+        messages: [
+            {
+                role: "user",
+                content: {
+                    type: "text",
+                    text: `Usa mcp2-core:search para cargar el contexto activo` +
+                        (project_id ? ` del proyecto "${project_id}"` : "") +
+                        (topic ? ` sobre "${topic}"` : "") +
+                        ` (target="all", detail_level="compact", limit=6) antes de proponer cambios o investigar archivos.`,
+                },
+            },
+        ],
+    }));
+    server.registerPrompt("setup", {
+        title: "Configure Workspace Preferences",
+        description: "Run onboarding on the active repository and persist docs/extensions/auto-capture prefs.",
+        argsSchema: {
+            workspace_root: z.string().optional(),
+        },
+    }, async ({ workspace_root }) => ({
+        messages: [
+            {
+                role: "user",
+                content: {
+                    type: "text",
+                    text: `Ejecuta mcp2-core:search(target="policy"` +
+                        (workspace_root ? `, workspace_root=${JSON.stringify(workspace_root)}` : "") +
+                        `). Si devuelve onboarding.needs_setup=true, pregúntame qué harness/formato prefiero, ` +
+                        `qué extensiones/rutas debe crear el MCP y cuáles NO, dónde guardar los docs y si activar auto_capture, ` +
+                        `y guárdalo con mcp2-core:execute(ops=[{"op":"workspace.configure", "sync_rules": true, ...}]).`,
+                },
+            },
+        ],
+    }));
+    server.registerPrompt("save", {
+        title: "Save Decision or Error Fix",
+        description: "Persist a business/architecture decision or verified bugfix into shared SQLite memory.",
+        argsSchema: {
+            summary: z.string(),
+            kind: z.string().optional(),
+        },
+    }, async ({ summary, kind }) => ({
+        messages: [
+            {
+                role: "user",
+                content: {
+                    type: "text",
+                    text: `Guarda esto en la memoria persistente usando mcp2-core:execute: ` +
+                        `${kind ? `[kind=${kind}] ` : ""}"${summary}". Usa memory.upsert o knowledge.record ` +
+                        `con tags bilingües (ES/EN).`,
+                },
+            },
+        ],
+    }));
+    server.registerPrompt("doc", {
+        title: "Create or Patch YAML/Markdown Doc via MCP",
+        description: "Generate or partially update .yaml/.yml and .md files via templates, AST patches, and Markdown section patches.",
+        argsSchema: {
+            goal: z.string(),
+            path: z.string().optional(),
+        },
+    }, async ({ goal, path: docPath }) => ({
+        messages: [
+            {
+                role: "user",
+                content: {
+                    type: "text",
+                    text: `Consulta primero mcp2-core:search(target="templates") y luego usa mcp2-core:execute ` +
+                        `(doc.create, md.section o yaml.patch; solo se escriben .yaml/.yml y .md en disco) ` +
+                        `para: "${goal}"` +
+                        (docPath ? ` (ruta sugerida: "${docPath}")` : "") +
+                        `.`,
+                },
+            },
+        ],
+    }));
+    return server;
+}
