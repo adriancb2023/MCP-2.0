@@ -608,13 +608,13 @@ El repositorio incluye `dist/` compilado con saltos de línea LF para funcionar 
 
 ```bash
 # Con pnpm:
-pnpm add -g github:adriancb2023/mcp2-core
+pnpm add -g github:adriancb2023/MCP-2.0
 # O ejecución puntual sin instalar globalmente:
-pnpm dlx github:adriancb2023/mcp2-core --help
+pnpm dlx github:adriancb2023/MCP-2.0 --help
 
 # Con npm / npx:
-npm install -g github:adriancb2023/mcp2-core
-npx -y github:adriancb2023/mcp2-core --help
+npm install -g github:adriancb2023/MCP-2.0
+npx -y github:adriancb2023/MCP-2.0 --help
 ```
 
 ### Desarrollo local, compilación y tests

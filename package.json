@@ -38,11 +38,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/adriancb2023/mcp2-core.git"
+    "url": "git+https://github.com/adriancb2023/MCP-2.0.git"
   },
-  "homepage": "https://github.com/adriancb2023/mcp2-core#readme",
+  "homepage": "https://github.com/adriancb2023/MCP-2.0#readme",
   "bugs": {
-    "url": "https://github.com/adriancb2023/mcp2-core/issues"
+    "url": "https://github.com/adriancb2023/MCP-2.0/issues"
   },
   "author": "Adrian Cruz Barranco",
   "keywords": [
