@@ -17,6 +17,13 @@ export const MEMORY_KINDS = [
   "structural_decision",
   "convention",
 ] as const;
+export const MEMORY_KIND_ALIASES: Record<string, MemoryKind> = {
+  decision: "business_decision",
+  architecture: "structural_decision",
+  config: "context",
+  rule: "convention",
+  preference: "convention",
+};
 export const MEMORY_STATUSES = ["active", "superseded", "deprecated"] as const;
 export const LINK_RELATIONS = [
   "caused_by",
@@ -89,7 +96,9 @@ export class MemoryStore {
     kind: string;
   } {
     const status = input.status ?? "active";
-    if (!MEMORY_KINDS.includes(input.kind as MemoryKind)) {
+    const resolvedKind =
+      MEMORY_KIND_ALIASES[input.kind.trim().toLowerCase()] ?? input.kind.trim();
+    if (!MEMORY_KINDS.includes(resolvedKind as MemoryKind)) {
       throw new Error(`Unsupported memory kind: ${JSON.stringify(input.kind)}`);
     }
     if (!MEMORY_STATUSES.includes(status as MemoryStatus)) {
@@ -102,7 +111,7 @@ export class MemoryStore {
     const projectId = input.projectId ?? null;
     const normTags = normalizeTags(input.tags);
     const normFiles = [...new Set((input.sourceFiles ?? []).map((f) => f.trim()).filter(Boolean))].sort();
-    const dedupHash = computeHash(projectId ?? "__global__", input.kind, input.title);
+    const dedupHash = computeHash(projectId ?? "__global__", resolvedKind, input.title);
     const now = utcNow();
 
     return this.db.transaction(() => {
@@ -162,7 +171,7 @@ export class MemoryStore {
           .run(
             entryId,
             projectId,
-            input.kind,
+            resolvedKind,
             input.title.trim(),
             input.summary.trim(),
             input.details ?? null,
@@ -181,7 +190,7 @@ export class MemoryStore {
         this.markSuperseded(entryId, input.supersedesId, now);
       }
 
-      return { id: entryId, action, project_id: projectId, kind: input.kind };
+      return { id: entryId, action, project_id: projectId, kind: resolvedKind };
     });
   }
 

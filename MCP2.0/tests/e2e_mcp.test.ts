@@ -209,3 +209,84 @@ test("e2e stateless streamable-http negotiates MCP 2.0 (2026-07-28) with skills 
     ctx.db.close();
   }
 });
+
+test("e2e onboarding detects read-only harness, surfaces workspace templates, and resolves @docs/", async () => {
+  const dir = makeTempDir("mcp2-onboard-");
+  const ws = path.join(dir, "aidlc-proj");
+  fs.mkdirSync(path.join(ws, ".aidlc-orchestrator", "templates"), { recursive: true });
+  fs.writeFileSync(path.join(ws, ".aidlc-env"), "AIDLC_DEFAULT_MODEL=default\n", "utf8");
+  fs.writeFileSync(
+    path.join(ws, ".aidlc-orchestrator", "templates", "feature-spec.md"),
+    "# Spec: {{title}}\n",
+    "utf8"
+  );
+
+  const dbPath = path.join(dir, "knowledge.db");
+  const settings = loadSettings({ dbPath, workspace: ws });
+  const cliJs = path.join(settings.packageRoot, "dist", "cli.js");
+
+  const client = new Client({ name: "onboard-client", version: "0.1.0" });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [cliJs, "--transport", "stdio", "--db", dbPath, "--workspace", ws],
+  });
+
+  await client.connect(transport);
+  try {
+    // 1. First search triggers onboarding and surfaces workspace templates
+    const firstSearch = await client.callTool({
+      name: "search",
+      arguments: { target: "templates" },
+    });
+    const firstPayload = JSON.parse(String((firstSearch.content[0] as { text?: string }).text)) as {
+      templates: Array<{ template: string }>;
+      onboarding?: { needs_setup: boolean; detected_harness: string };
+    };
+    assert.equal(firstPayload.onboarding?.needs_setup, true);
+    assert.equal(firstPayload.onboarding?.detected_harness, "aidlc");
+    assert.ok(firstPayload.templates.some((t) => t.template === "feature-spec.md"));
+
+    // 2. Configure workspace preferences and create a file under @docs/
+    const configRes = await client.callTool({
+      name: "execute",
+      arguments: {
+        ops: [
+          {
+            op: "workspace.configure",
+            docs_dir: "aidlc-docs",
+            managed_extensions: [".md", ".yaml"],
+            auto_capture: true,
+          },
+          {
+            op: "doc.create",
+            template: "feature-spec.md",
+            path: "@docs/01-landing.md",
+            vars: { title: "Landing Page" },
+          },
+        ],
+      },
+    });
+    const configPayload = JSON.parse(String((configRes.content[0] as { text?: string }).text)) as {
+      onboarding?: unknown;
+      results: Array<{ path?: string }>;
+    };
+    assert.equal(configPayload.onboarding, undefined);
+    assert.equal(configPayload.results[1]?.path, "aidlc-docs/01-landing.md");
+    assert.ok(fs.existsSync(path.join(ws, "aidlc-docs", "01-landing.md")));
+    assert.ok(
+      fs.readFileSync(path.join(ws, "aidlc-docs", "01-landing.md"), "utf8").includes("# Spec: Landing Page")
+    );
+
+    // 3. Subsequent searches no longer emit onboarding
+    const secondSearch = await client.callTool({
+      name: "search",
+      arguments: { target: "memory", query: "Landing" },
+    });
+    const secondPayload = JSON.parse(String((secondSearch.content[0] as { text?: string }).text)) as {
+      onboarding?: unknown;
+    };
+    assert.equal(secondPayload.onboarding, undefined);
+  } finally {
+    await client.close();
+  }
+});

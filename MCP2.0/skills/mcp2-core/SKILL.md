@@ -7,7 +7,9 @@ description: Token-saving workflow for creating/editing .md, .yaml, .json files 
 
 Sigue estas 4 reglas para ahorrar tokens y evitar repetir errores entre proyectos:
 
-1. **Consulta memoria antes de investigar a ciegas:**
+1. **Onboarding en primera interacción:**
+   - Si `search` o `execute` devuelve `onboarding.needs_setup = true`, pregunta brevemente al usuario las decisiones sugeridas (dónde guardar los archivos, qué extensiones delegar y si activar auto-captura) y guárdalas con `execute(ops=[{"op": "workspace.configure", ...}])`.
+2. **Consulta memoria antes de investigar a ciegas:**
    - Al abrir un proyecto nuevo o iniciar una tarea, lee `memory://index` o ejecuta `search(target="memory", project_id=..., limit=5)`.
    - Ante cualquier fallo de tests, linter, build o duda arquitectónica, llama primero a `search(target="code_knowledge", query=..., language=...)`.
 2. **Delega `.md`, `.yaml`/`.yml` y `.json` al MCP (`execute`):**

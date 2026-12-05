@@ -129,6 +129,24 @@ test("code knowledge base works cross-project and handles stacktraces safely", (
 
     const full = kb.get(rec.id, "full");
     assert.ok(String(full?.good_example).includes("vi.hoisted"));
+
+    // Kind aliases (e.g. Engram compatibility) map cleanly
+    const mem = new MemoryStore(db);
+    const aliasMem = mem.upsert({
+      projectId: "project-beta",
+      kind: "decision",
+      title: "Usar caché Redis",
+      summary: "TTL 60s para sesiones.",
+    });
+    assert.equal(aliasMem.kind, "business_decision");
+
+    const aliasKb = kb.record({
+      originProjectId: "project-beta",
+      kind: "bugfix",
+      title: "Fix ECONNREFUSED",
+      solution: "Usar 127.0.0.1 en Node 24.",
+    });
+    assert.equal(aliasKb.kind, "error_fix");
   } finally {
     db.close();
   }

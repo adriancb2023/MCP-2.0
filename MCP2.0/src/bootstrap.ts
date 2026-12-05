@@ -17,6 +17,9 @@ export interface WorkspaceScan {
   commands: Record<string, string>;
   services: string[];
   source_files: string[];
+  harness_profile: string;
+  suggested_docs_dir: string;
+  template_dirs: string[];
 }
 
 export function scanWorkspaceStack(workspaceRoot: string): WorkspaceScan {
@@ -123,12 +126,66 @@ export function scanWorkspaceStack(workspaceRoot: string): WorkspaceScan {
     sourceFiles.push("README.md");
   }
 
+  let harnessProfile = "generic";
+  if (
+    fs.existsSync(path.join(root, ".aidlc-orchestrator")) ||
+    fs.existsSync(path.join(root, ".aidlc-env")) ||
+    fs.existsSync(path.join(root, "aidlc-docs"))
+  ) {
+    harnessProfile = "aidlc";
+  } else if (fs.existsSync(path.join(root, ".harness"))) {
+    harnessProfile = "apex-harness";
+  } else if (fs.existsSync(path.join(root, ".claude")) || fs.existsSync(path.join(root, "CLAUDE.md"))) {
+    harnessProfile = "claude";
+  } else if (fs.existsSync(path.join(root, ".cursor"))) {
+    harnessProfile = "cursor";
+  } else if (
+    fs.existsSync(path.join(root, "opencode.json")) ||
+    fs.existsSync(path.join(root, "opencode.jsonc"))
+  ) {
+    harnessProfile = "opencode";
+  }
+
+  const suggestedDocsDir = fs.existsSync(path.join(root, "aidlc-docs")) ? "aidlc-docs" : "docs";
+  const templateDirs: string[] = [];
+  for (const relTpl of [".aidlc-orchestrator/templates", "templates"]) {
+    const absTpl = path.join(root, relTpl);
+    if (fs.existsSync(absTpl) && fs.statSync(absTpl).isDirectory()) {
+      templateDirs.push(absTpl);
+    }
+  }
+
   return {
     name: path.basename(root) || "workspace",
     stack,
     commands,
     services,
     source_files: sourceFiles,
+    harness_profile: harnessProfile,
+    suggested_docs_dir: suggestedDocsDir,
+    template_dirs: templateDirs,
+  };
+}
+
+export function buildOnboardingPrompt(prefs: Record<string, unknown>): Record<string, unknown> | null {
+  if (prefs.configured) return null;
+  const projectId = String(prefs.project_id);
+  const docsDir = String(prefs.docs_dir ?? "docs");
+  const harnessProfile = String(prefs.harness_profile ?? "generic");
+  return {
+    needs_setup: true,
+    project_id: projectId,
+    detected_harness: harnessProfile,
+    detected_workspace: prefs.workspace_root,
+    suggested_docs_dir: docsDir,
+    suggested_extensions: prefs.managed_extensions,
+    message_for_model:
+      `Primera interacción en el proyecto '${projectId}' (harness detectado: ${harnessProfile}). ` +
+      "Antes de crear documentos, pregunta brevemente al usuario: " +
+      `(1) dónde guardar los documentos (sugerido: '${docsDir}' o raíz '.'), ` +
+      "(2) qué tipos/extensiones de archivo delegar al MCP (sugerido: .md, .yaml, .yml, .json), y " +
+      "(3) si desea activar la auto-captura de memoria al crear/editar archivos (sí/no). " +
+      "Luego guarda sus preferencias con execute(ops=[{\"op\":\"workspace.configure\",...}]).",
   };
 }
 
@@ -137,7 +194,12 @@ export function ensureProjectBootstrapped(
   memory: MemoryStore,
   workspaceRoot: string,
   projectId?: string | null
-): { projectId: string; seededEntries: string[] } {
+): {
+  projectId: string;
+  seededEntries: string[];
+  prefs: Record<string, unknown>;
+  onboarding: Record<string, unknown> | null;
+} {
   const root = path.resolve(workspaceRoot);
   let resolvedId = projectId ?? null;
   let existing: { id: string } | undefined;
@@ -160,12 +222,27 @@ export function ensureProjectBootstrapped(
     }
   }
 
+  const scan = scanWorkspaceStack(root);
+
   if (existing && resolvedId) {
-    return { projectId: existing.id, seededEntries: [] };
+    const existingPrefs =
+      db.getWorkspacePrefs(existing.id) ??
+      db.upsertWorkspacePrefs({
+        projectId: existing.id,
+        workspaceRoot: root,
+        harnessProfile: scan.harness_profile,
+        docsDir: scan.suggested_docs_dir,
+        configured: false,
+      });
+    return {
+      projectId: existing.id,
+      seededEntries: [],
+      prefs: existingPrefs,
+      onboarding: buildOnboardingPrompt(existingPrefs),
+    };
   }
 
   const finalId = resolvedId ?? deriveProjectId(root);
-  const scan = scanWorkspaceStack(root);
   db.ensureProject(finalId, {
     name: scan.name,
     rootPath: root,
@@ -197,7 +274,20 @@ export function ensureProjectBootstrapped(
     seededEntries.push(res.id);
   }
 
-  return { projectId: finalId, seededEntries };
+  const prefs = db.upsertWorkspacePrefs({
+    projectId: finalId,
+    workspaceRoot: root,
+    harnessProfile: scan.harness_profile,
+    docsDir: scan.suggested_docs_dir,
+    configured: false,
+  });
+
+  return {
+    projectId: finalId,
+    seededEntries,
+    prefs,
+    onboarding: buildOnboardingPrompt(prefs),
+  };
 }
 
 export function bootstrapWorkspace(opts: {

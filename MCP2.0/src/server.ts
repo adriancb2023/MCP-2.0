@@ -8,7 +8,11 @@ import type { SkillCatalog } from "@modelcontextprotocol/server/ext/skills";
 import { loadSkills } from "@modelcontextprotocol/server/ext/skills/node";
 import { z } from "zod";
 
-import { bootstrapWorkspace, ensureProjectBootstrapped } from "./bootstrap.js";
+import {
+  bootstrapWorkspace,
+  ensureProjectBootstrapped,
+  scanWorkspaceStack,
+} from "./bootstrap.js";
 import { loadSettings, type Settings, type SettingsOverrides } from "./config.js";
 import { patchMarkdownSection } from "./docs_engine/md_patcher.js";
 import { TemplateEngine } from "./docs_engine/templates.js";
@@ -38,6 +42,10 @@ export const CAPABILITIES_CATALOG: Array<{ op: string; args: string }> = [
   },
   { op: "knowledge.bump", args: "id" },
   { op: "memory.export_docs", args: "path, dataset?, project_id?, fmt?" },
+  {
+    op: "workspace.configure",
+    args: "docs_dir?, managed_extensions?, auto_capture?, harness_profile?",
+  },
   { op: "workspace.bootstrap", args: "harness?, project_id?, npx_package?" },
   { op: "knowledge.reindex_embeddings", args: "provider?, model?, force?, wait?" },
 ];
@@ -101,16 +109,26 @@ export async function createContext(overrides: SettingsOverrides = {}): Promise<
   };
 }
 
+function resolveDocPath(rawPath: string, docsDir: string): string {
+  if (rawPath.startsWith("@docs/")) {
+    const cleanDocs = docsDir === "." ? "" : docsDir.replace(/\/+$/, "");
+    const suffix = rawPath.slice("@docs/".length).replace(/^\/+/, "");
+    return cleanDocs ? `${cleanDocs}/${suffix}` : suffix;
+  }
+  return rawPath;
+}
+
 function maybeAutoCapture(
   ctx: MCP2Context,
   item: Record<string, unknown>,
   wsRoot: string,
   pid: string,
   dryRun: boolean,
+  autoCaptureEnabled: boolean,
   res: Record<string, unknown>,
   docMeta?: { template: string; variables: Record<string, unknown> }
 ): Record<string, unknown> {
-  if (dryRun || item.auto_capture === false) return res;
+  if (dryRun || !autoCaptureEnabled || item.auto_capture === false) return res;
   const targetPid = String(item.project_id ?? pid);
   const captured = docMeta
     ? ctx.autoCapture.captureDocCreate({
@@ -137,9 +155,13 @@ function runOp(
   item: Record<string, unknown>,
   wsRoot: string,
   pid: string,
+  prefs: Record<string, unknown>,
+  extraTemplateDirs: string[],
   dryRun: boolean
 ): Record<string, unknown> {
   const opName = String(item.op ?? "").trim();
+  const docsDir = String(prefs.docs_dir ?? "docs");
+  const autoCaptureEnabled = Boolean(prefs.auto_capture ?? true);
 
   switch (opName) {
     case "doc.create": {
@@ -147,43 +169,53 @@ function runOp(
       const variables = (item.vars as Record<string, unknown>) ?? {};
       const res = ctx.templates.createFile({
         workspaceRoot: wsRoot,
-        path: String(item.path ?? ""),
+        path: resolveDocPath(String(item.path ?? ""), docsDir),
         template,
         vars: variables,
+        extraDirs: extraTemplateDirs,
         overwrite: Boolean(item.overwrite ?? false),
         dryRun,
       });
-      return maybeAutoCapture(ctx, item, wsRoot, pid, dryRun, res, { template, variables });
+      return maybeAutoCapture(
+        ctx,
+        item,
+        wsRoot,
+        pid,
+        dryRun,
+        autoCaptureEnabled,
+        res,
+        { template, variables }
+      );
     }
 
     case "yaml.patch": {
       const res = patchYamlFile({
         workspaceRoot: wsRoot,
-        path: String(item.path ?? ""),
+        path: resolveDocPath(String(item.path ?? ""), docsDir),
         changes: (item.changes as PatchChange[]) ?? [],
         createIfMissing: item.create_if_missing !== false,
         validateSchema: (item.validate_schema as string | undefined) ?? null,
         dryRun,
       });
-      return maybeAutoCapture(ctx, item, wsRoot, pid, dryRun, res);
+      return maybeAutoCapture(ctx, item, wsRoot, pid, dryRun, autoCaptureEnabled, res);
     }
 
     case "json.patch": {
       const res = patchJsonFile({
         workspaceRoot: wsRoot,
-        path: String(item.path ?? ""),
+        path: resolveDocPath(String(item.path ?? ""), docsDir),
         changes: (item.changes as PatchChange[]) ?? [],
         createIfMissing: item.create_if_missing !== false,
         validateSchema: (item.validate_schema as string | undefined) ?? null,
         dryRun,
       });
-      return maybeAutoCapture(ctx, item, wsRoot, pid, dryRun, res);
+      return maybeAutoCapture(ctx, item, wsRoot, pid, dryRun, autoCaptureEnabled, res);
     }
 
     case "md.section": {
       const res = patchMarkdownSection({
         workspaceRoot: wsRoot,
-        path: String(item.path ?? ""),
+        path: resolveDocPath(String(item.path ?? ""), docsDir),
         section: String(item.section ?? ""),
         content: String(item.content ?? ""),
         mode: String(item.mode ?? "upsert"),
@@ -191,7 +223,7 @@ function runOp(
         createIfMissing: item.create_if_missing !== false,
         dryRun,
       });
-      return maybeAutoCapture(ctx, item, wsRoot, pid, dryRun, res);
+      return maybeAutoCapture(ctx, item, wsRoot, pid, dryRun, autoCaptureEnabled, res);
     }
 
     case "memory.upsert": {
@@ -285,6 +317,25 @@ function runOp(
         fmt: String(item.fmt ?? "md"),
         dryRun,
       });
+
+    case "workspace.configure": {
+      if (dryRun) {
+        return { op: "workspace.configure", status: "dry_run", project_id: pid };
+      }
+      const updatedPrefs = ctx.db.upsertWorkspacePrefs({
+        projectId: String(item.project_id ?? pid),
+        workspaceRoot: wsRoot,
+        harnessProfile: item.harness_profile as string | undefined,
+        docsDir: item.docs_dir as string | undefined,
+        managedExtensions: Array.isArray(item.managed_extensions)
+          ? item.managed_extensions.map((x) => String(x))
+          : undefined,
+        autoCapture:
+          typeof item.auto_capture === "boolean" ? item.auto_capture : undefined,
+        configured: true,
+      });
+      return { op: "workspace.configure", status: "ok", prefs: updatedPrefs };
+    }
 
     case "workspace.bootstrap":
       return bootstrapWorkspace({
@@ -410,10 +461,17 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
       }),
     },
     async (args) => {
+      const boot = ensureProjectBootstrapped(
+        ctx.db,
+        ctx.memory,
+        ctx.settings.defaultWorkspace,
+        args.project_id ?? null
+      );
+      const scan = scanWorkspaceStack(ctx.settings.defaultWorkspace);
       let payload: Record<string, unknown>;
       if (args.target === "templates") {
         const q = args.query.trim().toLowerCase();
-        let items = ctx.templates.catalog();
+        let items = ctx.templates.catalog(scan.template_dirs);
         if (q) {
           items = items.filter(
             (t) =>
@@ -450,6 +508,10 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
         });
       }
 
+      if (boot.onboarding) {
+        payload.onboarding = boot.onboarding;
+      }
+
       return {
         content: [{ type: "text", text: JSON.stringify(payload) }],
       };
@@ -480,16 +542,29 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
         ? path.resolve(args.workspace_root)
         : ctx.settings.defaultWorkspace;
       const dryRun = Boolean(args.dry_run);
-      const { projectId, seededEntries } = ensureProjectBootstrapped(ctx.db, ctx.memory, wsRoot);
+      const { projectId, seededEntries, prefs: initialPrefs, onboarding } = ensureProjectBootstrapped(
+        ctx.db,
+        ctx.memory,
+        wsRoot
+      );
+      let prefs = initialPrefs;
+      const scan = scanWorkspaceStack(wsRoot);
 
       const results: Array<Record<string, unknown>> = [];
       let shouldSyncHarness = false;
+      let configuredInBatch = false;
 
       for (const item of args.ops) {
         const opName = String(item.op ?? "").trim();
-        const res = runOp(ctx, item, wsRoot, projectId, dryRun);
+        const res = runOp(ctx, item, wsRoot, projectId, prefs, scan.template_dirs, dryRun);
         if (["memory.upsert", "memory.supersede", "knowledge.record"].includes(opName)) {
           shouldSyncHarness = true;
+        }
+        if (opName === "workspace.configure" && !dryRun) {
+          configuredInBatch = true;
+          if (res.prefs && typeof res.prefs === "object") {
+            prefs = res.prefs as Record<string, unknown>;
+          }
         }
         results.push(res);
       }
@@ -512,6 +587,9 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
       };
       if (seededEntries.length > 0) {
         payload.bootstrapped_entries = seededEntries;
+      }
+      if (onboarding && !configuredInBatch) {
+        payload.onboarding = onboarding;
       }
 
       return {
@@ -545,15 +623,20 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
       description: "Contexto y decisiones activas de un proyecto específico.",
       mimeType: "application/json",
     },
-    async (uri, variables) => ({
-      contents: [
-        {
-          uri: uri.href,
-          mimeType: "application/json",
-          text: JSON.stringify(ctx.memory.getProjectSummary(String(variables.project_id ?? ""))),
-        },
-      ],
-    })
+    async (uri, variables) => {
+      const pid = String(variables.project_id ?? "");
+      const summary = ctx.memory.getProjectSummary(pid);
+      const prefs = ctx.db.getWorkspacePrefs(pid);
+      return {
+        contents: [
+          {
+            uri: uri.href,
+            mimeType: "application/json",
+            text: JSON.stringify({ ...summary, workspace_prefs: prefs }),
+          },
+        ],
+      };
+    }
   );
 
   server.registerResource(

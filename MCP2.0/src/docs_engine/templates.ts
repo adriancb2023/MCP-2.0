@@ -83,9 +83,29 @@ export class TemplateEngine {
         : null;
   }
 
-  catalog(): Array<Record<string, unknown>> {
+  catalog(extraDirs: string[] = []): Array<Record<string, unknown>> {
     const items: Array<Record<string, unknown>> = [];
     const knownFiles = new Set(Object.values(TEMPLATE_METADATA).map((m) => m.file));
+
+    for (const dir of extraDirs) {
+      if (!fs.existsSync(dir)) continue;
+      for (const file of fs.readdirSync(dir).sort()) {
+        if (
+          file.endsWith(".eta") ||
+          file.endsWith(".md") ||
+          file.endsWith(".yml") ||
+          file.endsWith(".yaml")
+        ) {
+          items.push({
+            template: file.replace(/\.[^.]+\.eta$/, "").replace(/\.eta$/, ""),
+            file,
+            description: `Workspace template (${dir})`,
+            required: [],
+            optional: [],
+          });
+        }
+      }
+    }
 
     for (const [name, meta] of Object.entries(TEMPLATE_METADATA)) {
       items.push({ template: name, ...meta });
@@ -108,7 +128,11 @@ export class TemplateEngine {
     return items;
   }
 
-  render(templateName: string, variables: Record<string, unknown> = {}): string {
+  render(
+    templateName: string,
+    variables: Record<string, unknown> = {},
+    extraDirs: string[] = []
+  ): string {
     const meta = TEMPLATE_METADATA[templateName];
     let filename = meta ? meta.file : templateName;
 
@@ -152,6 +176,19 @@ export class TemplateEngine {
       ...variables,
     };
 
+    for (const dir of extraDirs) {
+      if (!fs.existsSync(dir)) continue;
+      const candidate = path.join(dir, filename);
+      if (fs.existsSync(candidate)) {
+        if (filename.endsWith(".eta")) {
+          const wsEta = new Eta({ views: dir, autoEscape: false, autoTrim: false });
+          return wsEta.render(`./${filename}`, ctx);
+        }
+        return fs.readFileSync(candidate, "utf8").replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_, k: string) =>
+          k in ctx ? String(ctx[k] ?? "") : `{{${k}}}`
+        );
+      }
+    }
     if (this.customEta && this.customDir && fs.existsSync(path.join(this.customDir, filename))) {
       return this.customEta.render(`./${filename}`, ctx);
     }
@@ -166,6 +203,7 @@ export class TemplateEngine {
     path: string;
     template: string;
     vars?: Record<string, unknown>;
+    extraDirs?: string[];
     overwrite?: boolean;
     dryRun?: boolean;
   }): Record<string, unknown> {
@@ -176,7 +214,7 @@ export class TemplateEngine {
       );
     }
 
-    const rendered = this.render(opts.template, opts.vars ?? {});
+    const rendered = this.render(opts.template, opts.vars ?? {}, opts.extraDirs ?? []);
     const before = fs.existsSync(target) ? fs.readFileSync(target, "utf8") : "";
     const summary = summarizeDiff(before, rendered);
 

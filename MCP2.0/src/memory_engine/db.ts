@@ -77,6 +77,18 @@ CREATE TABLE IF NOT EXISTS knowledge_links (
     PRIMARY KEY (from_id, to_id, relation)
 );
 
+CREATE TABLE IF NOT EXISTS workspace_prefs (
+    project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+    workspace_root TEXT NOT NULL,
+    harness_profile TEXT NOT NULL DEFAULT 'generic',
+    docs_dir TEXT NOT NULL DEFAULT 'docs',
+    managed_extensions_json TEXT NOT NULL DEFAULT '[".md",".yaml",".yml",".json"]',
+    auto_capture INTEGER NOT NULL DEFAULT 1,
+    configured INTEGER NOT NULL DEFAULT 0,
+    configured_at TEXT,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS embeddings (
     entry_id TEXT NOT NULL,
     source_table TEXT NOT NULL CHECK (source_table IN ('memory_entries', 'code_knowledge')),
@@ -303,6 +315,85 @@ export class Database {
         now
       );
     return projectId;
+  }
+
+  getWorkspacePrefs(projectId: string): Record<string, unknown> | null {
+    const row = this.conn
+      .prepare("SELECT * FROM workspace_prefs WHERE project_id = ?")
+      .get(projectId) as DbRow | undefined;
+    if (!row) return null;
+    return {
+      project_id: row.project_id,
+      workspace_root: row.workspace_root,
+      harness_profile: row.harness_profile,
+      docs_dir: row.docs_dir,
+      managed_extensions: loadJsonList(row.managed_extensions_json as string | null),
+      auto_capture: Boolean(row.auto_capture),
+      configured: Boolean(row.configured),
+      configured_at: row.configured_at ?? null,
+      updated_at: row.updated_at,
+    };
+  }
+
+  upsertWorkspacePrefs(opts: {
+    projectId: string;
+    workspaceRoot: string;
+    harnessProfile?: string;
+    docsDir?: string;
+    managedExtensions?: string[];
+    autoCapture?: boolean;
+    configured?: boolean;
+  }): Record<string, unknown> {
+    const now = utcNow();
+    const existing = this.getWorkspacePrefs(opts.projectId);
+    const harnessProfile =
+      opts.harnessProfile ?? (existing?.harness_profile as string | undefined) ?? "generic";
+    const docsDir = opts.docsDir ?? (existing?.docs_dir as string | undefined) ?? "docs";
+    const managedExts =
+      opts.managedExtensions ??
+      (existing?.managed_extensions as string[] | undefined) ?? [
+        ".md",
+        ".yaml",
+        ".yml",
+        ".json",
+      ];
+    const autoCapture =
+      opts.autoCapture ?? (existing?.auto_capture as boolean | undefined) ?? true;
+    const configured =
+      opts.configured ?? (existing?.configured as boolean | undefined) ?? false;
+    const configuredAt = configured
+      ? ((existing?.configured_at as string | null | undefined) ?? now)
+      : null;
+
+    this.conn
+      .prepare(
+        `INSERT INTO workspace_prefs (
+           project_id, workspace_root, harness_profile, docs_dir,
+           managed_extensions_json, auto_capture, configured, configured_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(project_id) DO UPDATE SET
+           workspace_root = excluded.workspace_root,
+           harness_profile = excluded.harness_profile,
+           docs_dir = excluded.docs_dir,
+           managed_extensions_json = excluded.managed_extensions_json,
+           auto_capture = excluded.auto_capture,
+           configured = excluded.configured,
+           configured_at = COALESCE(workspace_prefs.configured_at, excluded.configured_at),
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        opts.projectId,
+        opts.workspaceRoot,
+        harnessProfile,
+        docsDir,
+        dumpJson(managedExts),
+        autoCapture ? 1 : 0,
+        configured ? 1 : 0,
+        configuredAt,
+        now
+      );
+
+    return this.getWorkspacePrefs(opts.projectId)!;
   }
 
   close(): void {

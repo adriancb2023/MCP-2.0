@@ -18,6 +18,16 @@ export const KB_KINDS = [
   "antipattern",
   "snippet_recipe",
 ] as const;
+export const KB_KIND_ALIASES: Record<string, KbKind> = {
+  bugfix: "error_fix",
+  bug: "error_fix",
+  error: "error_fix",
+  pattern: "snippet_recipe",
+  recipe: "snippet_recipe",
+  test: "test_pattern",
+  lint: "lint_rule",
+  "anti-pattern": "antipattern",
+};
 export const KB_SCOPES = ["global", "project"] as const;
 export const KB_SEVERITIES = ["low", "medium", "high", "critical"] as const;
 
@@ -83,7 +93,8 @@ export class CodeKnowledgeBase {
   } {
     const scope = input.scope ?? "global";
     const severity = input.severity ?? "medium";
-    if (!KB_KINDS.includes(input.kind as KbKind)) {
+    const resolvedKind = KB_KIND_ALIASES[input.kind.trim().toLowerCase()] ?? input.kind.trim();
+    if (!KB_KINDS.includes(resolvedKind as KbKind)) {
       throw new Error(`Unsupported code knowledge kind: ${JSON.stringify(input.kind)}`);
     }
     if (!KB_SCOPES.includes(scope as KbScope)) {
@@ -104,7 +115,7 @@ export class CodeKnowledgeBase {
     const dedupHash = computeHash(
       scope,
       scope === "project" ? (originPid ?? "__project__") : "__global__",
-      input.kind,
+      resolvedKind,
       normLang,
       normFw,
       input.title,
@@ -153,7 +164,7 @@ export class CodeKnowledgeBase {
             now,
             existing.id
           );
-        return { id: existing.id, action: "updated", kind: input.kind, scope };
+        return { id: existing.id, action: "updated", kind: resolvedKind, scope };
       }
 
       const entryId = newId("ck");
@@ -170,7 +181,7 @@ export class CodeKnowledgeBase {
           entryId,
           originPid,
           scope,
-          input.kind,
+          resolvedKind,
           normLang,
           normFw,
           severity,
@@ -186,7 +197,7 @@ export class CodeKnowledgeBase {
           now,
           now
         );
-      return { id: entryId, action: "created", kind: input.kind, scope };
+      return { id: entryId, action: "created", kind: resolvedKind, scope };
     });
   }
 
