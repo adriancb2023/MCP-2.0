@@ -33,6 +33,7 @@ export declare class HybridSearchEngine {
         search_mode_used: string;
     };
     private searchFts;
+    private queryDesignFts;
     private queryMemoryFts;
     private queryKbFts;
     private searchVector;

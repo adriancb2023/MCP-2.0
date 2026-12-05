@@ -1,8 +1,8 @@
-# MCP 2.0 (`mcp2-core`) — Documentación Eficiente y Memoria Persistente Multi-Proyecto
+# MCP 2.0 (`mcp2-core`) — Documentación Eficiente, Memoria Persistente y Sistema de Diseño RAG
 
 > **Estado del repositorio:** Implementado en **100% Node.js / TypeScript** (paquete `mcp2-core`, Node `>=22.5` con `node:sqlite`, MCP `2026-07-28`, `@modelcontextprotocol/server@2.4.0`, `stdio` + `streamable-http`).
 
-Servidor **MCP 2.0** diseñado para **ahorrar tokens en el agente** y dotar a cualquier cliente de IA de **memoria persistente en SQLite FTS5, reglas globales y conocimiento de errores multi-proyecto**.
+Servidor **MCP 2.0** diseñado para **ahorrar tokens en el agente** y dotar a cualquier cliente de IA de **memoria persistente en SQLite FTS5, reglas globales, conocimiento de errores multi-proyecto y un RAG de Sistema de Diseño compartido entre Diseño y Desarrollo**.
 
 ---
 
@@ -57,14 +57,16 @@ En lugar de exponer 20–30 herramientas con esquemas enormes en cada turno, `mc
 1. **Al iniciar sesión o abrir un proyecto:**
    - Detecta el repositorio activo por **MCP `roots`**, parámetro `workspace_root` o `cwd` (en modo global tipo Claude Desktop sin carpeta abierta, funciona en modo *unbound* para reglas globales y conocimiento cross-project sin contaminar tu `$HOME`).
    - En la primera interacción con un repositorio nuevo (`needs_setup: true`), el servidor orienta al agente para acordar carpeta de documentación (`docs_dir`), extensiones delegadas, rutas permitidas/bloqueadas y `auto_capture`, guardándolo en `workspace_prefs` con `workspace.configure`.
-2. **Al consultar contexto antes de investigar a ciegas (`search` / `memory://*`):**
-   - `search(target="all" | "memory" | "code_knowledge" | "rules" | "policy" | "schema" | "templates" | "capabilities" | "projects")` busca primero con **SQLite FTS5 BM25** (<5 ms, cero modelos en RAM) y devuelve hits compactos (`detail_level="compact"`) para no inflar el contexto.
-   - Si no hay hits FTS5 o pides `mode="hybrid"` / `"semantic"`, activa búsqueda vectorial *lazy* y fusión **RRF**.
-   - Con `detail_level="full"` o `include_links=true`, resuelve relaciones de grafo en `knowledge_links` (`caused_by`, `solved_by`, `supersedes`, `relates_to`, `enforced_by`) entre memorias de proyecto, fixes cross-project y reglas globales.
-3. **Al crear o actualizar documentos y memoria (`execute` en lotes `ops[]`):**
+2. **Al consultar contexto y Sistema de Diseño antes de investigar a ciegas (`search` / `memory://*`):**
+   - `search(target="all" | "memory" | "code_knowledge" | "rules" | "design_system" | "policy" | "schema" | "templates" | "capabilities" | "projects")` busca primero con **SQLite FTS5 BM25** (<5 ms, cero modelos en RAM) y devuelve hits compactos (`detail_level="compact"`) para no inflar el contexto.
+   - `memory://design-system` y `search(target="design_system", query="...", detail_level="full")` funcionan como un **RAG local del Sistema de Diseño del equipo** (colores, tipografía, espaciado, componentes, accesibilidad y reglas *Do/Don't*) sin tener que volcar guías gigantes en cada prompt.
+   - Si no hay hits FTS5 o pides `mode="hybrid"` / `"semantic"`, activa búsqueda vectorial *lazy* y fusión **RRF** (en `design_system_entries` también se indexa un vector rápido TF-IDF de 512 dims al guardar).
+   - Con `detail_level="full"` o `include_links=true`, resuelve relaciones de grafo en `knowledge_links` (`caused_by`, `solved_by`, `supersedes`, `relates_to`, `enforced_by`) entre memorias de proyecto, fixes cross-project, reglas globales y piezas del sistema de diseño (`dsx_*`).
+3. **Al crear o actualizar documentos, memoria y Sistema de Diseño (`execute` en lotes `ops[]`):**
    - **Salida exclusiva `.yaml` / `.yml` / `.md`:** los `.md` se guardan como Markdown (ideales para documentación narrativa, especificaciones y tablas), los `.yaml`/`.yml` como YAML (ideales para plantillas y parches AST por clave con comentarios), y los `.json`/`.mdc` no protegidos se convierten automáticamente a `.yaml`. Archivos de código (`.ts`, `.py`, etc.) o rutas en `blocked_paths` (`package.json`, `tsconfig.json`, `.env*`) quedan bloqueados por política.
    - **Auto-captura pasiva:** crear o parchear documentos vía `doc.create`, `md.section`, `yaml.patch` o `json.patch` indexa automáticamente un mapa compacto (`summary`) y un extracto en `details` (hasta 4.800 chars) dentro de `memory_entries` + `memory_fts`, listo para buscarse en sesiones futuras.
    - **Reglas generales y conocimiento:** `rule.upsert` guarda reglas independientes de proyecto (`global_rules`), `memory.upsert` / `memory.supersede` guarda decisiones y `knowledge.record` guarda errores/recetas compartidos entre repositorios.
+   - **Sistema de Diseño RAG (`design_system.*` + CLI `mcp2-design`):** Diseño puede guardar tokens/reglas con el prompt interactivo `/design-system` (o importar JSON de Figma/W3C `$value` o Markdown `.md`) y exportar un paquete portable `design-system.yaml` / `.md`; Desarrollo lo importa con `mcp2-design import design-system.yaml` o `design_system.import` y el agente lo consulta vía MCP bajo demanda.
 
 ---
 
@@ -84,6 +86,7 @@ En lugar de exponer 20–30 herramientas con esquemas enormes en cada turno, `mc
   - [6.1. Taxonomía: qué se guarda y dónde](#61-taxonomía-qué-se-guarda-y-dónde)
   - [6.2. Modelo de datos en SQLite + FTS5 + Grafo](#62-modelo-de-datos-en-sqlite--fts5--grafo)
   - [6.3. Ciclo de vida: captura, deduplicación y recuperación](#63-ciclo-de-vida-captura-deduplicación-y-recuperación)
+  - [6.4. Sistema de Diseño RAG compartido (Diseño → Desarrollo)](#64-sistema-de-diseño-rag-compartido-diseño--desarrollo)
 - [7. Sistema 3: Scripts desacoplados de Embeddings (opcional / lazy)](#7-sistema-3-scripts-desacoplados-de-embeddings-opcional--lazy)
 - [8. Estructura del proyecto](#8-estructura-del-proyecto)
 - [9. Opciones avanzadas (HTTP compartido, desarrollo local y tests)](#9-opciones-avanzadas-http-compartido-desarrollo-local-y-tests)
@@ -159,14 +162,15 @@ El servidor expone únicamente **2 Tools** (además de **Resources**, **Prompts*
 | Primitiva | Nombre | Propósito |
 | :--- | :--- | :--- |
 | **RPC (MCP 2.0)** | `server/discover` | Anuncia versión (`2026-07-28` + fallback *legacy*), capacidades y `ttlMs` |
-| **Tool** | `search` | Consulta memoria (`memory`), fixes (`code_knowledge`), reglas (`rules`), `all`, `schema`, `policy`, `templates`, `capabilities` o `projects` (`readOnlyHint`) |
-| **Tool** | `execute` | Ejecuta un lote de operaciones sobre archivos (`.yaml`/`.yml`/`.md`), memoria, enlaces, reglas globales, configuración o embeddings |
+| **Tool** | `search` | Consulta memoria (`memory`), fixes (`code_knowledge`), reglas (`rules`), Sistema de Diseño (`design_system`), `all`, `schema`, `policy`, `templates`, `capabilities` o `projects` (`readOnlyHint`) |
+| **Tool** | `execute` | Ejecuta un lote de operaciones sobre archivos (`.yaml`/`.yml`/`.md`), memoria, enlaces, reglas globales, Sistema de Diseño (`design_system.*`), configuración o embeddings |
 | **Resource** | `memory://index` | Índice compacto de proyectos, decisiones activas, reglas globales activas y conocimiento top |
 | **Resource** | `memory://rules` | Reglas globales activas independientes de cualquier proyecto |
+| **Resource** | `memory://design-system` | Índice compacto del Sistema de Diseño activo del equipo (tokens, componentes y categorías RAG) |
 | **Resource** | `memory://schema` | Esquema completo de tablas SQLite, relaciones `knowledge_links`, taxonomías y presets por harness |
 | **Resource** | `memory://project/{project_id}` | Contexto, enlaces y preferencias activas de cada proyecto |
 | **Resource** | `templates://catalog` | Lista de plantillas Eta disponibles y variables requeridas |
-| **Prompts** | `context`, `setup`, `save`, `doc` | Atajos `/` en Claude Code, VS Code Copilot y Claude Desktop |
+| **Prompts** | `context`, `setup`, `save`, `doc`, `design-system` | Atajos `/` en Antigravity, Claude Code, VS Code Copilot y Claude Desktop |
 | **Skill** | `skill://mcp2-core/SKILL.md` | Guía compacta de uso (*progressive disclosure*) para el agente |
 
 ---
@@ -236,6 +240,21 @@ Un único endpoint de lectura con filtros estrictos (`target`, `query`, `project
   "arguments": {
     "target": "templates",
     "query": "adr readme"
+  }
+}
+```
+
+#### Ejemplo D: Consultar tokens o reglas del Sistema de Diseño como RAG
+
+```json
+{
+  "tool": "search",
+  "arguments": {
+    "target": "design_system",
+    "query": "botón primario color y accesibilidad",
+    "detail_level": "full",
+    "include_links": true,
+    "limit": 5
   }
 }
 ```
@@ -340,10 +359,12 @@ Permite enviar **una operación o un lote (*batch*) de operaciones** en `ops[]` 
 
 - **`memory://index`:** Devuelve un resumen mínimo con proyectos indexados, últimas decisiones estructurales activas, reglas globales activas y conocimiento top.
 - **`memory://rules`:** Lista todas las reglas generales habilitadas independientes de cualquier proyecto.
+- **`memory://design-system`:** Índice compacto del Sistema de Diseño activo del equipo (`active_system`, categorías y títulos de piezas RAG listas para consultar bajo demanda).
 - **`memory://schema`:** Devuelve tablas SQLite, claves foráneas, relaciones de `knowledge_links` y presets por harness.
 - **`memory://project/{project_id}`:** Resumen estructurado del contexto, enlaces y política de archivos del proyecto activo.
 - **`templates://catalog`:** Lista de plantillas disponibles y sus variables requeridas.
-- **`skill://mcp2-core/SKILL.md`:** Playbook corto (*progressive disclosure*) para que el agente consulte memoria/reglas antes de actuar y use `execute` para docs/configs.
+- **`skill://mcp2-core/SKILL.md`:** Playbook corto (*progressive disclosure*) para que el agente consulte memoria/reglas/diseño antes de actuar y use `execute` para docs/configs.
+- **Prompts (`/`):** `context` (cargar contexto activo), `setup` (onboard de políticas del workspace), `save` (guardar decisión/fix), `doc` (crear/parchear YAML/MD) y **`design-system`** (guiar en lenguaje sencillo a Diseño o Dev para capturar, consultar, exportar o importar el Sistema de Diseño).
 
 ---
 
@@ -365,10 +386,11 @@ El motor documental genera **únicamente `.yaml`, `.yml` y `.md` en disco**. Los
 
 ## 6. Sistema 2: Memoria + Reglas Globales + Grafo de Conocimiento
 
-Este sistema separa claramente **tres almacenes lógicos dentro de la misma base SQLite**, enlazables entre sí mediante `knowledge_links`:
+Este sistema separa claramente **cuatro almacenes lógicos dentro de la misma base SQLite**, enlazables entre sí mediante `knowledge_links`:
 1. **Memoria de Contexto y Decisiones** (`memory_entries`: por proyecto o global).
 2. **Base de Conocimiento de Código** (`code_knowledge`: errores resueltos, lint, tests y antipatrones multi-proyecto).
 3. **Reglas Generales Multi-Proyecto** (`global_rules`: instrucciones independientes de cualquier proyecto, filtrables por harness o extensión).
+4. **Sistema de Diseño RAG del Equipo** (`design_systems` + `design_system_entries`: fundamentos, colores, tipografía, espaciado, componentes, accesibilidad y reglas *Do/Don't* compartidas de Diseño a Desarrollo).
 
 ---
 
@@ -511,7 +533,43 @@ CREATE TABLE workspace_prefs (
     updated_at TEXT NOT NULL
 );
 
--- 7. Índices FTS5 (búsqueda léxica BM25 instantánea) + tabla embeddings
+-- 7. Sistema de Diseño RAG compartido entre Diseño y Desarrollo (SCHEMA_VERSION = 6)
+CREATE TABLE design_systems (
+    id TEXT PRIMARY KEY,
+    slug TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    version TEXT NOT NULL DEFAULT '1.0.0',
+    owner_team TEXT,
+    description TEXT,
+    principles_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE design_system_entries (
+    id TEXT PRIMARY KEY, -- prefijo dsx_*
+    system_id TEXT NOT NULL REFERENCES design_systems(id) ON DELETE CASCADE,
+    category TEXT NOT NULL CHECK (category IN (
+        'foundation', 'color', 'typography', 'spacing', 'component',
+        'pattern', 'accessibility', 'guideline', 'content', 'iconography', 'other'
+    )),
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    content TEXT,
+    tokens_json TEXT NOT NULL DEFAULT '{}',
+    dos_donts_json TEXT NOT NULL DEFAULT '{}',
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    source_ref TEXT,
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'deprecated')),
+    dedup_hash TEXT UNIQUE,
+    times_queried INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+-- 8. Índices FTS5 (memory_fts, code_knowledge_fts, design_system_fts) + embeddings
+--    embeddings admite source_table IN ('memory_entries', 'code_knowledge', 'design_system_entries')
 ```
 
 > **Arquitectura FTS5-first + Embeddings por script:** El servidor MCP principal **no carga modelos pesados al arrancar**. Los registros nuevos quedan indexados al instante en `FTS5` (con triggers `INSERT`/`UPDATE`/`DELETE`) y un script independiente los vectoriza bajo demanda.
@@ -548,6 +606,59 @@ sequenceDiagram
 
 ---
 
+### 6.4. Sistema de Diseño RAG compartido (Diseño → Desarrollo)
+
+En lugar de volcar archivos gigantes de CSS o guías estáticas en cada proyecto, el **Sistema de Diseño vive dentro del MCP como un RAG consultable bajo demanda**:
+
+```mermaid
+flowchart LR
+    D["Equipo de Diseño (Prompt /design-system, Figma/W3C JSON o Guía .md)"] -->|"design_system.upsert / import"| DB[("SQLite FTS5 + Vectores (dsx_*)")]
+    DB -->|"design_system.export / mcp2-design export"| PACK["Paquete portable design-system.yaml / .md"]
+    PACK -->|"mcp2-design import (archivo o URL HTTPS)"| DEVDB[("MCP local del Equipo Dev")]
+    DEVDB -->|"search(target='design_system', query='botón primario')"| AGENT["Agente de Código (solo recibe los tokens y reglas exactos)"]
+```
+
+#### Para el equipo de Diseño (crear y exportar sin tecnicismos)
+1. Abre tu cliente MCP conectado (p. ej. Claude Desktop) y lanza el prompt **`/design-system`** (o pídele al agente: *"Guíame para guardar nuestro sistema de diseño en mcp2-core"*).
+2. El agente hará preguntas sencillas bloque a bloque (**colores, tipografía, espaciado, botones/componentes, accesibilidad y Do/Don't**) y guardará cada pieza como un chunk RAG mediante `design_system.configure` + `design_system.upsert` (o importará directamente un archivo de **Figma / W3C Design Tokens JSON** con `$value` o una guía **Markdown `.md`** con `design_system.import`).
+3. Cuando terminen, exportan un único archivo portable para enviarlo al equipo de desarrollo (por chat, Git, Notion o URL HTTPS):
+
+```bash
+# Por CLI:
+mcp2-design export design-system.yaml
+# O en Markdown legible para humanos:
+mcp2-design export design-system.md --fmt md
+```
+
+#### Para el equipo de Desarrollo (importar y preguntar al MCP)
+1. Importar el paquete en 1 comando (o pedirle al agente que ejecute `design_system.import`, que acepta fichero local, URL HTTPS, Figma JSON o Markdown):
+
+```bash
+mcp2-design import design-system.yaml
+# También acepta URL HTTPS o tokens Figma JSON directamente:
+mcp2-design import https://intranet.empresa.com/design/design-system.yaml
+mcp2-design status
+```
+
+2. Al programar UI desde cualquier repositorio (o incluso en modo global *unbound*), el agente consulta primero el catálogo compacto (`memory://design-system`) y luego pide solo lo que necesita:
+
+```json
+{
+  "tool": "search",
+  "arguments": {
+    "target": "design_system",
+    "query": "botón primario colores y foco",
+    "detail_level": "full",
+    "include_links": true,
+    "limit": 5
+  }
+}
+```
+
+> **Categorías RAG soportadas (`dsx_*`):** `foundation`, `color`, `typography`, `spacing`, `component`, `pattern`, `accessibility`, `guideline`, `content`, `iconography`, `other` (con alias automáticos en español e inglés y enlaces en `knowledge_links` hacia decisiones `mem_*` o reglas `gr_*`).
+
+---
+
 ## 7. Sistema 3: Scripts desacoplados de Embeddings (opcional / lazy)
 
 1. **Escritura instantánea sin bloqueo:** Cuando el agente guarda una decisión o error con `execute`, el MCP solo escribe en SQLite + FTS5. No espera a calcular ningún vector.
@@ -566,11 +677,12 @@ sequenceDiagram
 MCP-2.0/
 ├── README.md
 ├── LICENSE
-├── package.json                   # Binarios: mcp2-core, mcp2-server, mcp2-init, mcp2-connect, mcp2-embed
+├── package.json                   # Binarios: mcp2-core, mcp2-server, mcp2-init, mcp2-connect, mcp2-design, mcp2-embed
 ├── tsconfig.json
 ├── dist/                          # Compilado listo para npx / pnpm dlx / tarball GitHub (LF)
 ├── src/
 │   ├── cli.ts                     # Binarios `mcp2-core` / `mcp2-server` (stdio y streamable-http)
+│   ├── design_cli.ts              # Binario `mcp2-design` (status, export .yaml/.md, import file/HTTPS/JSON/MD)
 │   ├── server.ts                  # McpServer (v2): search, execute, resources, prompts, skills
 │   ├── config.ts                  # Rutas workspace, DB global, unbound detection y deriveProjectId
 │   ├── security.ts                # Path sandboxing, escritura atómica y resúmenes diff
@@ -583,7 +695,8 @@ MCP-2.0/
 │   │   ├── yaml_patcher.ts        # Parcheo AST con `yaml` preservando comentarios + claves con punto + Ajv
 │   │   └── md_patcher.ts          # Inserción/actualización por secciones Markdown
 │   └── memory_engine/
-│       ├── db.ts                  # node:sqlite WAL (SCHEMA_VERSION=5) + triggers FTS5 + migraciones
+│       ├── db.ts                  # node:sqlite WAL (SCHEMA_VERSION=6) + triggers FTS5 + migraciones
+│       ├── design_system.ts       # Team Design System RAG (`dsx_*`), export/import YAML/Figma JSON/MD + TF-IDF
 │       ├── memory_store.ts        # Contexto, negocio, arquitectura y superseded links
 │       ├── code_kb.ts             # Errores, tests, lint, antipatrones cross-project
 │       ├── global_rules.ts        # Reglas generales multi-proyecto
@@ -601,7 +714,7 @@ MCP-2.0/
 ├── skills/
 │   └── mcp2-core/
 │       └── SKILL.md               # MCP Skill (io.modelcontextprotocol/skills)
-└── tests/                         # Suite node:test (22 tests unitarios + integración + E2E stdio/HTTP)
+└── tests/                         # Suite node:test (27 tests unitarios, migraciones v6, CLI y E2E stdio/HTTP)
 ```
 
 ---
@@ -616,7 +729,7 @@ cd MCP-2.0
 npm install
 npm run typecheck
 npm test
-npm link   # expone mcp2-core, mcp2-server, mcp2-init, mcp2-connect y mcp2-embed globalmente
+npm link   # expone mcp2-core, mcp2-server, mcp2-init, mcp2-connect, mcp2-design y mcp2-embed globalmente
 ```
 
 *(Opcional: para habilitar embeddings neuronales locales en CPU sin LLM instala `npm install @huggingface/transformers`.)*
@@ -660,3 +773,4 @@ mcp2-server --transport streamable-http --host 127.0.0.1 --port 8765 --token mi-
 - [x] **Fase 2 — `docs_engine` + `auto_capture` (YAML + Markdown):** `doc.create` (`.yaml`/`.yml`/`.md`), `md.section` (`.md` nativo o `.yaml` AST), `yaml.patch` (AST con comentarios, claves con puntos/corchetes y Ajv) y auto-captura con índice `details` en SQLite.
 - [x] **Fase 3 — Scripts de Embeddings sin LLM:** `scripts/embed_sync.mjs`, `scripts/embed_query.mjs`, proveedor `tfidf` / `@huggingface/transformers` y fusión híbrida RRF *lazy*.
 - [x] **Fase 4 — Conectividad Universal MCP, `MCP Roots`, `Prompts`, distribución GitHub & E2E:** Soporte multi-cliente (`claude-desktop`, `claude`, `cursor`, `vscode`/`copilot`, `opencode`, `windsurf`, `cline`, `roo`, `antigravity`), schemas compatibles sin `propertyNames`/`nullable`, `annotations`, `MCP roots` + modo global *unbound*, `--doctor` / `--print-config`, `/health` + Bearer token en `streamable-http` y paquete listo con `dist/` para `npm` / `pnpm` desde GitHub.
+- [x] **Fase 5 — Team Design System RAG (`dsx_*`), migración `SCHEMA_VERSION=6`, import/export y CLI `mcp2-design`:** Almacén `design_systems` + `design_system_entries` + `design_system_fts` + vector TF-IDF inmediato, consulta RAG vía `search(target="design_system")` y `memory://design-system`, prompt interactivo `/design-system`, ops `design_system.configure` / `upsert` / `import` / `export` / `delete` (paquetes `.yaml`, tokens Figma/W3C `.json` `$value`, guías `.md` y URLs HTTPS) y CLI `mcp2-design`.

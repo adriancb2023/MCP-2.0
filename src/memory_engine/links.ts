@@ -14,7 +14,7 @@ export type LinkRelation = (typeof LINK_RELATIONS)[number];
 
 export interface NodeSummary {
   id: string;
-  table: "memory_entries" | "code_knowledge" | "global_rules";
+  table: "memory_entries" | "code_knowledge" | "global_rules" | "design_system_entries";
   kind: string;
   title: string;
   project_id: string | null;
@@ -85,6 +85,18 @@ export function resolveNodesBatch(
     });
   }
 
+  for (const row of db.conn
+    .prepare(`SELECT id, category, title FROM design_system_entries WHERE id IN (${ph})`)
+    .all(...unique) as Array<{ id: string; category: string; title: string }>) {
+    map.set(row.id, {
+      id: row.id,
+      table: "design_system_entries",
+      kind: row.category,
+      title: row.title,
+      project_id: null,
+    });
+  }
+
   return map;
 }
 
@@ -119,13 +131,13 @@ export function createValidatedLink(
   const fromNode = nodes.get(cleanFrom);
   if (!fromNode) {
     throw new Error(
-      `Source node ${JSON.stringify(cleanFrom)} not found in memory_entries, code_knowledge, or global_rules.`
+      `Source node ${JSON.stringify(cleanFrom)} not found in memory_entries, code_knowledge, global_rules, or design_system_entries.`
     );
   }
   const toNode = nodes.get(cleanTo);
   if (!toNode) {
     throw new Error(
-      `Target node ${JSON.stringify(cleanTo)} not found in memory_entries, code_knowledge, or global_rules.`
+      `Target node ${JSON.stringify(cleanTo)} not found in memory_entries, code_knowledge, global_rules, or design_system_entries.`
     );
   }
 

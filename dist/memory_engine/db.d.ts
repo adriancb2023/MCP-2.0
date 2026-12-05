@@ -1,6 +1,6 @@
 /** Node.js built-in SQLite WAL database manager with FTS5 triggers and helpers. */
 import { DatabaseSync } from "node:sqlite";
-export declare const SCHEMA_VERSION = 5;
+export declare const SCHEMA_VERSION = 6;
 export declare function utcNow(): string;
 export declare function newId(prefix: string): string;
 export declare function normalizeText(value: string | null | undefined): string;
@@ -14,8 +14,11 @@ export declare class Database {
     readonly conn: DatabaseSync;
     constructor(dbPath: string);
     private initSchema;
+    private migrateEmbeddingsSourceConstraint;
     private migrateWorkspacePrefsToYamlAndMd;
     private migrateWorkspacePrefsColumns;
+    private txDepth;
+    private txSeq;
     transaction<T>(fn: () => T): T;
     ensureProject(projectId: string, opts?: {
         name?: string | null;

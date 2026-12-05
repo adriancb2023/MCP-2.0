@@ -6,6 +6,7 @@ import { TemplateEngine } from "./docs_engine/templates.js";
 import { AutoCapture } from "./memory_engine/auto_capture.js";
 import { CodeKnowledgeBase } from "./memory_engine/code_kb.js";
 import { Database } from "./memory_engine/db.js";
+import { DesignSystemStore } from "./memory_engine/design_system.js";
 import { MemoryExporter } from "./memory_engine/exporter.js";
 import { HybridSearchEngine } from "./memory_engine/hybrid_search.js";
 import { GlobalRulesStore } from "./memory_engine/global_rules.js";
@@ -20,6 +21,7 @@ export interface MCP2Context {
     memory: MemoryStore;
     kb: CodeKnowledgeBase;
     rules: GlobalRulesStore;
+    designSystem: DesignSystemStore;
     templates: TemplateEngine;
     exporter: MemoryExporter;
     autoCapture: AutoCapture;

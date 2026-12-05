@@ -37,12 +37,14 @@ import { applyHarnessConfigs } from "./harness_adapters.js";
 import { AutoCapture } from "./memory_engine/auto_capture.js";
 import { CodeKnowledgeBase } from "./memory_engine/code_kb.js";
 import { Database } from "./memory_engine/db.js";
+import { DesignSystemStore } from "./memory_engine/design_system.js";
 import { countPendingEmbeddings, queryVectorsLazily } from "./memory_engine/embedders.js";
 import { MemoryExporter } from "./memory_engine/exporter.js";
 import { HybridSearchEngine } from "./memory_engine/hybrid_search.js";
 import { GlobalRulesStore } from "./memory_engine/global_rules.js";
 import { MemoryStore } from "./memory_engine/memory_store.js";
 import { describeKnowledgeSchema } from "./memory_engine/schema_info.js";
+import { atomicWriteText, resolveSafePath } from "./security.js";
 
 export const CAPABILITIES_CATALOG: Array<{ op: string; args: string }> = [
   { op: "doc.create", args: "template? | content?, path (.yaml|.yml|.md; .json/.mdc -> .yaml), vars?, overwrite?" },
@@ -61,6 +63,23 @@ export const CAPABILITIES_CATALOG: Array<{ op: string; args: string }> = [
   },
   { op: "rule.toggle", args: "id | rule_key, enabled" },
   { op: "rule.delete", args: "id | rule_key" },
+  {
+    op: "design_system.configure",
+    args: "name?, slug?, version?, owner_team?, description?, principles?, status?",
+  },
+  {
+    op: "design_system.upsert",
+    args: "title, category?, summary?, content?, tokens?, dos?, donts?, tags?, source_ref?, entries? (batch array)",
+  },
+  {
+    op: "design_system.import",
+    args: "content? | path? | url? (YAML pack, W3C/Figma tokens JSON, or Markdown guide), system_slug?, name?, version?, owner_team?",
+  },
+  {
+    op: "design_system.export",
+    args: "path? (default design-system.yaml), fmt? (yaml|md), system_slug?",
+  },
+  { op: "design_system.delete", args: "id | system_slug" },
   {
     op: "knowledge.record",
     args: "kind, title, solution, scope?, language?, framework?, severity?, symptom?, root_cause?, verified_with?, tags?",
@@ -115,6 +134,7 @@ export interface MCP2Context {
   memory: MemoryStore;
   kb: CodeKnowledgeBase;
   rules: GlobalRulesStore;
+  designSystem: DesignSystemStore;
   templates: TemplateEngine;
   exporter: MemoryExporter;
   autoCapture: AutoCapture;
@@ -128,6 +148,7 @@ export async function createContext(overrides: SettingsOverrides = {}): Promise<
   const memory = new MemoryStore(db);
   const kb = new CodeKnowledgeBase(db);
   const rules = new GlobalRulesStore(db);
+  const designSystem = new DesignSystemStore(db);
   const templates = new TemplateEngine(settings.templatesDir, settings.customTemplatesDir);
   const exporter = new MemoryExporter(db, templates);
   const autoCapture = new AutoCapture(memory, kb);
@@ -156,6 +177,7 @@ export async function createContext(overrides: SettingsOverrides = {}): Promise<
     memory,
     kb,
     rules,
+    designSystem,
     templates,
     exporter,
     autoCapture,
@@ -228,7 +250,7 @@ function maybeAutoCapture(
   return res;
 }
 
-function runOp(
+async function runOp(
   ctx: MCP2Context,
   item: Record<string, unknown>,
   wsRoot: string | null,
@@ -236,7 +258,7 @@ function runOp(
   prefs: Record<string, unknown>,
   extraTemplateDirs: string[],
   dryRun: boolean
-): Record<string, unknown> {
+): Promise<Record<string, unknown>> {
   const opName = String(item.op ?? "").trim();
   const docsDir = String(prefs.docs_dir ?? "docs");
   const autoCaptureEnabled = Boolean(prefs.auto_capture ?? true);
@@ -614,6 +636,190 @@ function runOp(
       return { op: "rule.delete", status: "ok", ...res };
     }
 
+    case "design_system.configure": {
+      const targetSlug =
+        (item.system_slug as string | undefined) ?? (item.slug as string | undefined) ?? null;
+      if (dryRun) {
+        return { op: "design_system.configure", status: "dry_run", name: item.name ?? targetSlug };
+      }
+      const res = ctx.designSystem.configureSystem({
+        slug: targetSlug,
+        name: (item.name as string | undefined) ?? null,
+        version: (item.version as string | undefined) ?? null,
+        ownerTeam: (item.owner_team as string | undefined) ?? null,
+        description: (item.description as string | undefined) ?? null,
+        principles: Array.isArray(item.principles)
+          ? item.principles.map((p) => String(p))
+          : null,
+        status: item.status === "archived" ? "archived" : undefined,
+      });
+      return { op: "design_system.configure", status: "ok", ...res };
+    }
+
+    case "design_system.upsert": {
+      const batch = Array.isArray(item.entries)
+        ? (item.entries as Array<Record<string, unknown>>)
+        : [item];
+      if (dryRun) {
+        return {
+          op: "design_system.upsert",
+          status: "dry_run",
+          count: batch.length,
+          titles: batch.map((e) => e.title),
+        };
+      }
+      const results = batch.map((raw) =>
+        ctx.designSystem.upsertEntry({
+          systemSlug:
+            (raw.system_slug as string | undefined) ??
+            (raw.slug as string | undefined) ??
+            (item.system_slug as string | undefined) ??
+            (item.slug as string | undefined) ??
+            null,
+          systemName: (raw.system_name as string | undefined) ?? (item.system_name as string | undefined) ?? null,
+          systemVersion: (raw.system_version as string | undefined) ?? (item.system_version as string | undefined) ?? null,
+          ownerTeam: (raw.owner_team as string | undefined) ?? (item.owner_team as string | undefined) ?? null,
+          category: (raw.category as string | undefined) ?? "foundation",
+          title: String(raw.title ?? ""),
+          summary: (raw.summary as string | undefined) ?? null,
+          content: (raw.content as string | undefined) ?? (raw.details as string | undefined) ?? null,
+          tokens:
+            raw.tokens && typeof raw.tokens === "object" && !Array.isArray(raw.tokens)
+              ? (raw.tokens as Record<string, unknown>)
+              : null,
+          dos: Array.isArray(raw.dos) ? raw.dos.map((x) => String(x)) : null,
+          donts: Array.isArray(raw.donts) ? raw.donts.map((x) => String(x)) : null,
+          tags: Array.isArray(raw.tags) ? raw.tags.map((x) => String(x)) : null,
+          sourceRef: (raw.source_ref as string | undefined) ?? null,
+          status: raw.status === "deprecated" ? "deprecated" : "active",
+        })
+      );
+      return results.length === 1
+        ? { op: "design_system.upsert", status: "ok", ...results[0]! }
+        : {
+            op: "design_system.upsert",
+            status: "ok",
+            count: results.length,
+            entries: results,
+          };
+    }
+
+    case "design_system.import": {
+      if (dryRun) {
+        return {
+          op: "design_system.import",
+          status: "dry_run",
+          source: item.path ?? item.url ?? "(inline)",
+        };
+      }
+      let rawText: string;
+      let sourceName = String(item.source_name ?? "");
+      if (typeof item.content === "string") {
+        rawText = item.content;
+        if (!sourceName) sourceName = "inline";
+      } else if (item.content && typeof item.content === "object") {
+        rawText = JSON.stringify(item.content);
+        if (!sourceName) sourceName = "inline.json";
+      } else if (typeof item.url === "string" && item.url.trim()) {
+        const parsedUrl = new URL(item.url.trim());
+        const isLoopback = ["127.0.0.1", "localhost", "[::1]"].includes(
+          parsedUrl.hostname.toLowerCase()
+        );
+        if (parsedUrl.protocol !== "https:" && !(parsedUrl.protocol === "http:" && isLoopback)) {
+          throw new Error("design_system.import `url` only supports HTTPS URLs (or loopback HTTP for local testing).");
+        }
+        const resp = await fetch(parsedUrl.href, { signal: AbortSignal.timeout(15_000) });
+        if (!resp.ok) {
+          throw new Error(`Failed to fetch ${parsedUrl.href}: HTTP ${resp.status}`);
+        }
+        rawText = await resp.text();
+        if (!sourceName) sourceName = parsedUrl.href;
+      } else if (typeof item.path === "string" && item.path.trim()) {
+        if (!wsRoot) {
+          throw new Error(
+            "design_system.import with relative `path` requires an active workspace; pass `content` or `url` in unbound mode."
+          );
+        }
+        const rel = resolveDocPath(item.path.trim(), docsDir);
+        const abs = resolveSafePath(wsRoot, rel);
+        rawText = fs.readFileSync(abs, "utf8");
+        if (!sourceName) sourceName = rel;
+      } else {
+        throw new Error("design_system.import requires `content`, `path`, or `url`.");
+      }
+
+      const res = ctx.designSystem.importContent(rawText, {
+        sourceName,
+        systemSlug:
+          (item.system_slug as string | undefined) ?? (item.slug as string | undefined) ?? null,
+        name: (item.name as string | undefined) ?? null,
+        version: (item.version as string | undefined) ?? null,
+        ownerTeam: (item.owner_team as string | undefined) ?? null,
+      });
+      return { op: "design_system.import", status: "ok", ...res };
+    }
+
+    case "design_system.export": {
+      const requestedPath = String(
+        item.path ?? (item.fmt === "md" ? "design-system.md" : "design-system.yaml")
+      );
+      const fmt: "yaml" | "md" =
+        item.fmt === "md" || requestedPath.toLowerCase().endsWith(".md") ? "md" : "yaml";
+      const bundle = ctx.designSystem.exportBundle({
+        systemSlug:
+          (item.system_slug as string | undefined) ?? (item.slug as string | undefined) ?? null,
+        fmt,
+      });
+
+      if (!wsRoot) {
+        return {
+          op: "design_system.export",
+          status: dryRun ? "dry_run" : "ok",
+          fmt: bundle.fmt,
+          system_slug: bundle.system_slug,
+          system_name: bundle.system_name,
+          version: bundle.version,
+          entries_count: bundle.entries_count,
+          bytes: Buffer.byteLength(bundle.content, "utf8"),
+          content: bundle.content,
+          note: "Sin workspace activo: contenido devuelto en `content` para guardarlo/compartirlo.",
+        };
+      }
+
+      const targetPath = resolveDocPath(requestedPath, docsDir);
+      const { verdict, blocked } = guardFilePolicy(targetPath, prefs, "design_system.export");
+      if (blocked) return blocked;
+
+      const absTarget = resolveSafePath(wsRoot, verdict.outputPath!);
+      if (!dryRun) {
+        atomicWriteText(absTarget, bundle.content);
+      }
+      return {
+        op: "design_system.export",
+        status: dryRun ? "dry_run" : "ok",
+        path: verdict.outputPath!,
+        ...(verdict.convertedFrom
+          ? { converted_from: verdict.convertedFrom, conversion: verdict.conversion }
+          : {}),
+        fmt: bundle.fmt,
+        system_slug: bundle.system_slug,
+        system_name: bundle.system_name,
+        version: bundle.version,
+        entries_count: bundle.entries_count,
+        bytes: Buffer.byteLength(bundle.content, "utf8"),
+      };
+    }
+
+    case "design_system.delete": {
+      const id = (item.id as string | undefined) ?? null;
+      const slug = (item.system_slug as string | undefined) ?? null;
+      if (dryRun) {
+        return { op: "design_system.delete", status: "dry_run", target: id ?? slug };
+      }
+      const res = ctx.designSystem.deleteTarget({ id, systemSlug: slug });
+      return { op: "design_system.delete", status: "ok", ...res };
+    }
+
     case "workspace.bootstrap":
       return bootstrapWorkspace({
         db: ctx.db,
@@ -826,8 +1032,8 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
     {
       title: "Search Memory & Knowledge",
       description:
-        "Compact query across project/business/architecture memory, cross-project code knowledge, " +
-        "templates, known projects, or execute capabilities.",
+        "Compact RAG query across project memory, cross-project code knowledge, " +
+        "global rules, team design system (`design_system`), templates, projects, or capabilities.",
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
@@ -840,6 +1046,7 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
             "memory",
             "code_knowledge",
             "rules",
+            "design_system",
             "all",
             "capabilities",
             "templates",
@@ -1044,7 +1251,8 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
         !wsRes.workspaceRoot &&
         args.target !== "projects" &&
         args.target !== "schema" &&
-        args.target !== "rules"
+        args.target !== "rules" &&
+        args.target !== "design_system"
       ) {
         const idx = ctx.memory.getIndex();
         const known = ((idx.projects as Array<Record<string, unknown>>) ?? [])
@@ -1086,6 +1294,7 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
                   "doc.create | yaml.patch | md.section | json.patch | memory.upsert | " +
                     "memory.supersede | memory.link | knowledge.record | knowledge.bump | " +
                     "rule.upsert | rule.toggle | rule.delete | " +
+                    "design_system.configure | design_system.upsert | design_system.import | design_system.export | design_system.delete | " +
                     "memory.export_docs | workspace.configure | workspace.bootstrap | knowledge.reindex_embeddings"
                 ),
             })
@@ -1129,7 +1338,7 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
 
       for (const item of args.ops) {
         const opName = String(item.op ?? "").trim();
-        const res = runOp(
+        const res = await runOp(
           ctx,
           item,
           wsRoot,
@@ -1296,6 +1505,24 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
     })
   );
 
+  server.registerResource(
+    "memory-design-system",
+    "memory://design-system",
+    {
+      description: "Compact index of the shared team Design System (tokens, components, guidelines) for RAG lookup.",
+      mimeType: "application/json",
+    },
+    async (uri) => ({
+      contents: [
+        {
+          uri: uri.href,
+          mimeType: "application/json",
+          text: JSON.stringify(ctx.designSystem.getCatalogSummary()),
+        },
+      ],
+    })
+  );
+
   server.registerPrompt(
     "context",
     {
@@ -1398,6 +1625,35 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
               `para: "${goal}"` +
               (docPath ? ` (ruta sugerida: "${docPath}")` : "") +
               `.`,
+          },
+        },
+      ],
+    })
+  );
+
+  server.registerPrompt(
+    "design-system",
+    {
+      title: "Capture, Query, or Share Team Design System",
+      description: "Interactive guide for designers & devs to save, query (RAG), export, or import a team Design System.",
+      argsSchema: {
+        mode: z.string().optional(),
+        topic: z.string().optional(),
+      },
+    },
+    async ({ mode, topic }) => ({
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text:
+              mode?.toLowerCase() === "import"
+                ? `Importa este sistema de diseño en mcp2-core usando execute(ops=[{"op":"design_system.import", ...}]) (soporta design-system.yaml, Figma/W3C tokens JSON o guía Markdown)${topic ? ` desde "${topic}"` : ""}.`
+                : mode?.toLowerCase() === "export"
+                  ? `Exporta el sistema de diseño activo de mcp2-core con execute(ops=[{"op":"design_system.export", "path": "design-system.yaml"}]) para poder enviarlo al equipo de desarrollo.`
+                  : `Guíame paso a paso en lenguaje sencillo (sin tecnicismos) para guardar o consultar nuestro sistema de diseño en mcp2-core${topic ? ` sobre "${topic}"` : ""}. ` +
+                    `Lee memory://design-system o search(target="design_system") primero; si vamos a guardar piezas nuevas, hazme preguntas simples (colores, tipografía, espaciado, botones/componentes, reglas) y guarda cada bloque como chunk RAG con design_system.upsert.`,
           },
         },
       ],

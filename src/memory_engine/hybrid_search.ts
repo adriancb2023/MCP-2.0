@@ -4,6 +4,7 @@ import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 
 import { formatKbRow } from "./code_kb.js";
 import { Database, type DbRow, loadJsonList } from "./db.js";
+import { formatDesignEntryRow, normalizeDesignCategory } from "./design_system.js";
 import { getLinksForIds } from "./links.js";
 import { formatMemoryRow } from "./memory_store.js";
 
@@ -264,8 +265,74 @@ export class HybridSearchEngine {
     if (opts.target === "code_knowledge" || opts.target === "all") {
       results.push(...this.queryKbFts(opts));
     }
+    if (opts.target === "design_system" || opts.target === "all") {
+      results.push(...this.queryDesignFts(opts));
+    }
     results.sort((a, b) => Number(b.score ?? 0) - Number(a.score ?? 0));
     return results.slice(0, opts.limit);
+  }
+
+  private queryDesignFts(opts: {
+    matchExpr: string;
+    kinds: string[] | null;
+    framework: string | null;
+    tags: string[] | null;
+    status: string;
+    detailLevel: "compact" | "full";
+    limit: number;
+  }): Array<Record<string, unknown>> {
+    const where: string[] = [];
+    const params: SQLInputValue[] = ["active"];
+    where.push("ds.status = ?");
+    if (opts.status === "active") {
+      where.push("d.status = 'active'");
+    }
+    if (opts.framework) {
+      where.push("LOWER(ds.slug) = ?");
+      params.push(opts.framework.trim().toLowerCase());
+    }
+    if (opts.kinds && opts.kinds.length > 0) {
+      const cats = [...new Set(opts.kinds.map((k) => normalizeDesignCategory(k)))];
+      where.push(`d.category IN (${cats.map(() => "?").join(",")})`);
+      params.push(...cats);
+    }
+
+    const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+    const fetchLimit = opts.tags && opts.tags.length > 0 ? Math.max(opts.limit * 10, 100) : opts.limit * 2;
+
+    const rows = (
+      opts.matchExpr
+        ? this.db.conn
+            .prepare(
+              `SELECT d.*, ds.slug AS system_slug, ds.name AS system_name, ds.version AS system_version,
+                      (-bm25(design_system_fts, 0.0, 3.0, 5.0, 3.0, 2.0, 2.5, 4.0)) AS rank_score
+               FROM design_system_fts
+               JOIN design_system_entries d ON d.id = design_system_fts.entry_id
+               JOIN design_systems ds ON ds.id = d.system_id
+               ${whereSql} ${whereSql ? "AND" : "WHERE"} design_system_fts MATCH ?
+               ORDER BY rank_score DESC, d.times_queried DESC, d.updated_at DESC
+               LIMIT ?`
+            )
+            .all(...params, opts.matchExpr, fetchLimit)
+        : this.db.conn
+            .prepare(
+              `SELECT d.*, ds.slug AS system_slug, ds.name AS system_name, ds.version AS system_version,
+                      (1.0 + d.times_queried * 0.05) AS rank_score
+               FROM design_system_entries d
+               JOIN design_systems ds ON ds.id = d.system_id
+               ${whereSql}
+               ORDER BY d.times_queried DESC, d.updated_at DESC
+               LIMIT ?`
+            )
+            .all(...params, fetchLimit)
+    ) as DbRow[];
+
+    return collectRows(rows, {
+      tags: opts.tags,
+      limit: opts.limit,
+      formatter: (r) => formatDesignEntryRow(r, opts.detailLevel),
+      scorer: (r) => Math.max(0.01, Number(r.rank_score ?? 1)),
+    });
   }
 
   private queryMemoryFts(opts: {
@@ -452,6 +519,30 @@ export class HybridSearchEngine {
           if ([...reqTags].some((t) => !rowTags.has(t))) continue;
         }
         formatted = formatMemoryRow(row, opts.detailLevel);
+      } else if (entryId.startsWith("dsx_")) {
+        if (opts.target !== "design_system" && opts.target !== "all") continue;
+        const row = this.db.conn
+          .prepare(
+            `SELECT d.*, ds.slug AS system_slug, ds.name AS system_name, ds.version AS system_version
+             FROM design_system_entries d
+             JOIN design_systems ds ON ds.id = d.system_id
+             WHERE d.id = ?`
+          )
+          .get(entryId) as DbRow | undefined;
+        if (!row) continue;
+        if (opts.status === "active" && row.status !== "active") continue;
+        if (opts.framework && String(row.system_slug).toLowerCase() !== opts.framework.toLowerCase()) {
+          continue;
+        }
+        if (opts.kinds && opts.kinds.length > 0) {
+          const cats = opts.kinds.map((k) => normalizeDesignCategory(k));
+          if (!cats.includes(normalizeDesignCategory(String(row.category)))) continue;
+        }
+        if (reqTags.size > 0) {
+          const rowTags = new Set(loadJsonList(row.tags_json as string | null));
+          if ([...reqTags].some((t) => !rowTags.has(t))) continue;
+        }
+        formatted = formatDesignEntryRow(row, opts.detailLevel);
       } else {
         if (opts.target !== "code_knowledge" && opts.target !== "all") continue;
         const row = this.db.conn

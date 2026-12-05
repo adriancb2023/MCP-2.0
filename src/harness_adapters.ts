@@ -499,6 +499,8 @@ function rulesMarkdown(projectId: string, policy: FilePolicy): string {
     `- **Proyecto activo:** \`${projectId}\` (perfil: \`${policy.harness_profile}\`, formato: \`${policy.preferred_format ?? "yaml+md"}\`)\n` +
     "- **Reglas globales y esquema:** consulta `mcp2-core:search` (`target=\"rules\"` o `target=\"schema\"`) " +
     "o lee `memory://rules` y `memory://schema` al iniciar sesión.\n" +
+    "- **Antes de crear pantallas o componentes UI:** consulta el RAG del sistema de diseño " +
+    "(`mcp2-core:search` con `target=\"design_system\"` o lee `memory://design-system`).\n" +
     "- **Antes de diagnosticar errores o diseñar cambios:** consulta `mcp2-core:search` " +
     `(\`target="code_knowledge"\` o \`"memory"\`, \`project_id="${projectId}"\`).\n` +
     `- **Para crear o editar docs y configs (${allowedExts}):** usa ` +

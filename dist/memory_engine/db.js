@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { DEFAULT_BLOCKED_PATHS, getHarnessPreset, isManagedOutputExtension, MANAGED_OUTPUT_EXTENSIONS, normalizeExtList, normalizePathPatternList, } from "../file_policy.js";
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
     version INTEGER PRIMARY KEY,
@@ -93,7 +93,7 @@ CREATE TABLE IF NOT EXISTS workspace_prefs (
 
 CREATE TABLE IF NOT EXISTS embeddings (
     entry_id TEXT NOT NULL,
-    source_table TEXT NOT NULL CHECK (source_table IN ('memory_entries', 'code_knowledge')),
+    source_table TEXT NOT NULL CHECK (source_table IN ('memory_entries', 'code_knowledge', 'design_system_entries')),
     model_name TEXT NOT NULL,
     dims INTEGER NOT NULL,
     vector_blob BLOB NOT NULL,
@@ -101,6 +101,44 @@ CREATE TABLE IF NOT EXISTS embeddings (
     embedded_at TEXT NOT NULL,
     PRIMARY KEY (entry_id, model_name)
 );
+
+CREATE TABLE IF NOT EXISTS design_systems (
+    id TEXT PRIMARY KEY,
+    slug TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    version TEXT NOT NULL DEFAULT '1.0.0',
+    owner_team TEXT,
+    description TEXT,
+    principles_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS design_system_entries (
+    id TEXT PRIMARY KEY,
+    system_id TEXT NOT NULL REFERENCES design_systems(id) ON DELETE CASCADE,
+    category TEXT NOT NULL DEFAULT 'foundation'
+        CHECK (category IN (
+            'foundation', 'color', 'typography', 'spacing', 'component',
+            'pattern', 'accessibility', 'guideline', 'content', 'iconography', 'other'
+        )),
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    content TEXT,
+    tokens_json TEXT NOT NULL DEFAULT '{}',
+    dos_donts_json TEXT NOT NULL DEFAULT '{}',
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    source_ref TEXT,
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'deprecated')),
+    dedup_hash TEXT UNIQUE,
+    times_queried INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_design_entries_filter
+    ON design_system_entries(system_id, status, category);
 
 CREATE INDEX IF NOT EXISTS idx_memory_project_kind
     ON memory_entries(project_id, kind, status);
@@ -227,6 +265,48 @@ END;
 CREATE TRIGGER IF NOT EXISTS trg_gr_ad AFTER DELETE ON global_rules BEGIN
     DELETE FROM global_rules_fts WHERE entry_id = OLD.id;
 END;
+
+CREATE VIRTUAL TABLE IF NOT EXISTS design_system_fts USING fts5(
+    entry_id UNINDEXED,
+    category,
+    title,
+    summary,
+    content,
+    tokens_text,
+    tags,
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_ds_ai AFTER INSERT ON design_system_entries BEGIN
+    INSERT INTO design_system_fts (entry_id, category, title, summary, content, tokens_text, tags)
+    VALUES (
+        NEW.id,
+        NEW.category,
+        NEW.title,
+        NEW.summary,
+        COALESCE(NEW.content, ''),
+        COALESCE(NEW.tokens_json, '{}'),
+        NEW.tags_json
+    );
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_ds_au AFTER UPDATE ON design_system_entries BEGIN
+    DELETE FROM design_system_fts WHERE entry_id = OLD.id;
+    INSERT INTO design_system_fts (entry_id, category, title, summary, content, tokens_text, tags)
+    VALUES (
+        NEW.id,
+        NEW.category,
+        NEW.title,
+        NEW.summary,
+        COALESCE(NEW.content, ''),
+        COALESCE(NEW.tokens_json, '{}'),
+        NEW.tags_json
+    );
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_ds_ad AFTER DELETE ON design_system_entries BEGIN
+    DELETE FROM design_system_fts WHERE entry_id = OLD.id;
+END;
 `;
 export function utcNow() {
     return new Date().toISOString();
@@ -291,11 +371,40 @@ export class Database {
         if (current < 5) {
             this.migrateWorkspacePrefsToYamlAndMd(current);
         }
+        if (current > 0 && current < 6) {
+            this.migrateEmbeddingsSourceConstraint();
+        }
         if (current < SCHEMA_VERSION) {
             this.conn
                 .prepare("INSERT OR REPLACE INTO schema_meta (version, applied_at) VALUES (?, ?)")
                 .run(SCHEMA_VERSION, utcNow());
         }
+    }
+    migrateEmbeddingsSourceConstraint() {
+        const tbl = this.conn
+            .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'embeddings'")
+            .get();
+        if (tbl?.sql?.includes("design_system_entries"))
+            return;
+        this.transaction(() => {
+            this.conn.exec(`
+        CREATE TABLE embeddings_v6 (
+            entry_id TEXT NOT NULL,
+            source_table TEXT NOT NULL CHECK (source_table IN ('memory_entries', 'code_knowledge', 'design_system_entries')),
+            model_name TEXT NOT NULL,
+            dims INTEGER NOT NULL,
+            vector_blob BLOB NOT NULL,
+            content_hash TEXT NOT NULL,
+            embedded_at TEXT NOT NULL,
+            PRIMARY KEY (entry_id, model_name)
+        );
+        INSERT INTO embeddings_v6 (entry_id, source_table, model_name, dims, vector_blob, content_hash, embedded_at)
+        SELECT entry_id, source_table, model_name, dims, vector_blob, content_hash, embedded_at FROM embeddings;
+        DROP TABLE embeddings;
+        ALTER TABLE embeddings_v6 RENAME TO embeddings;
+        CREATE INDEX IF NOT EXISTS idx_embeddings_source ON embeddings(source_table, model_name);
+      `);
+        });
     }
     migrateWorkspacePrefsToYamlAndMd(fromVersion) {
         const rows = this.conn
@@ -338,8 +447,34 @@ export class Database {
             }
         }
     }
+    txDepth = 0;
+    txSeq = 0;
     transaction(fn) {
+        if (this.txDepth > 0) {
+            const sp = `sp_${++this.txSeq}`;
+            this.conn.exec(`SAVEPOINT ${sp};`);
+            this.txDepth += 1;
+            try {
+                const result = fn();
+                this.conn.exec(`RELEASE SAVEPOINT ${sp};`);
+                return result;
+            }
+            catch (err) {
+                try {
+                    this.conn.exec(`ROLLBACK TO SAVEPOINT ${sp};`);
+                    this.conn.exec(`RELEASE SAVEPOINT ${sp};`);
+                }
+                catch {
+                    // ignore rollback failure if outer transaction already aborted
+                }
+                throw err;
+            }
+            finally {
+                this.txDepth -= 1;
+            }
+        }
         this.conn.exec("BEGIN IMMEDIATE;");
+        this.txDepth = 1;
         try {
             const result = fn();
             this.conn.exec("COMMIT;");
@@ -353,6 +488,9 @@ export class Database {
                 // ignore rollback failure if already aborted
             }
             throw err;
+        }
+        finally {
+            this.txDepth = 0;
         }
     }
     ensureProject(projectId, opts = {}) {

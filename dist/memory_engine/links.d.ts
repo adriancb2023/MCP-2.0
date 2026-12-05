@@ -4,7 +4,7 @@ export declare const LINK_RELATIONS: readonly ["caused_by", "solved_by", "supers
 export type LinkRelation = (typeof LINK_RELATIONS)[number];
 export interface NodeSummary {
     id: string;
-    table: "memory_entries" | "code_knowledge" | "global_rules";
+    table: "memory_entries" | "code_knowledge" | "global_rules" | "design_system_entries";
     kind: string;
     title: string;
     project_id: string | null;

@@ -4,6 +4,7 @@ import crypto from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadJsonList, utcNow } from "./db.js";
+import { canonicalDesignSystemText } from "./design_system.js";
 const WORD_RE = /[0-9A-Za-z\u00C0-\u024F_]+/g;
 export function packVector(vec) {
     const f32 = Float32Array.from(vec);
@@ -171,6 +172,7 @@ export function countPendingEmbeddings(db, modelName) {
     const sources = [
         ["memory_entries", canonicalMemoryText],
         ["code_knowledge", canonicalKbText],
+        ["design_system_entries", canonicalDesignSystemText],
     ];
     for (const [table, textFn] of sources) {
         const rows = db.conn.prepare(`SELECT * FROM ${table}`).all();
@@ -197,6 +199,7 @@ export async function syncEmbeddingsInDb(db, opts) {
     const sources = [
         ["memory_entries", canonicalMemoryText],
         ["code_knowledge", canonicalKbText],
+        ["design_system_entries", canonicalDesignSystemText],
     ];
     for (const [table, textFn] of sources) {
         const rows = db.conn.prepare(`SELECT * FROM ${table}`).all();
@@ -260,6 +263,9 @@ export function scoreStoredEmbeddings(conn, opts) {
         tables.push("memory_entries");
     if (opts.target === "code_knowledge" || opts.target === "all")
         tables.push("code_knowledge");
+    if (opts.target === "design_system" || opts.target === "all") {
+        tables.push("design_system_entries");
+    }
     if (tables.length === 0)
         return [];
     const placeholders = tables.map(() => "?").join(",");

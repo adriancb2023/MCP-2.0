@@ -3,6 +3,7 @@
 import { HARNESS_FILE_PRESETS } from "../file_policy.js";
 import { KB_KIND_ALIASES, KB_KINDS, KB_SCOPES, KB_SEVERITIES } from "./code_kb.js";
 import { Database, SCHEMA_VERSION } from "./db.js";
+import { DESIGN_SYSTEM_CATEGORIES, DESIGN_SYSTEM_CATEGORY_ALIASES } from "./design_system.js";
 import { GLOBAL_RULE_CATEGORIES, GLOBAL_RULE_ENFORCEMENTS } from "./global_rules.js";
 import { LINK_RELATIONS } from "./links.js";
 import { MEMORY_KIND_ALIASES, MEMORY_KINDS, MEMORY_STATUSES } from "./memory_store.js";
@@ -19,6 +20,8 @@ export function describeKnowledgeSchema(db: Database): Record<string, unknown> {
     global_rules: countTableRows(db, "SELECT COUNT(*) AS cnt FROM global_rules"),
     memory_entries: countTableRows(db, "SELECT COUNT(*) AS cnt FROM memory_entries"),
     code_knowledge: countTableRows(db, "SELECT COUNT(*) AS cnt FROM code_knowledge"),
+    design_systems: countTableRows(db, "SELECT COUNT(*) AS cnt FROM design_systems"),
+    design_system_entries: countTableRows(db, "SELECT COUNT(*) AS cnt FROM design_system_entries"),
     knowledge_links: countTableRows(db, "SELECT COUNT(*) AS cnt FROM knowledge_links"),
     embeddings: countTableRows(db, "SELECT COUNT(*) AS cnt FROM embeddings"),
   };
@@ -114,6 +117,32 @@ export function describeKnowledgeSchema(db: Database): Record<string, unknown> {
         fts_table: "code_knowledge_fts",
       },
       {
+        name: "design_systems",
+        scope: "team_design_system",
+        purpose: "Shared team design systems with version, owner_team, and core design principles.",
+        columns: ["id", "slug", "name", "version", "owner_team", "description", "principles_json", "status"],
+      },
+      {
+        name: "design_system_entries",
+        scope: "team_design_rag",
+        purpose: "RAG chunks of design tokens, components, patterns, accessibility, and brand guidelines.",
+        columns: [
+          "id",
+          "system_id",
+          "category",
+          "title",
+          "summary",
+          "content",
+          "tokens_json",
+          "dos_donts_json",
+          "tags_json",
+          "source_ref",
+          "status",
+          "times_queried",
+        ],
+        fts_table: "design_system_fts",
+      },
+      {
         name: "knowledge_links",
         scope: "graph",
         purpose: "Directed semantic graph edges linking memory_entries, code_knowledge, and global_rules.",
@@ -134,7 +163,12 @@ export function describeKnowledgeSchema(db: Database): Record<string, unknown> {
     ],
     graph_relations: {
       table: "knowledge_links",
-      supported_nodes: ["memory_entries (mem_*)", "code_knowledge (ck_*)", "global_rules (gr_*)"],
+      supported_nodes: [
+        "memory_entries (mem_*)",
+        "code_knowledge (ck_*)",
+        "global_rules (gr_*)",
+        "design_system_entries (dsx_*)",
+      ],
       relations: {
         caused_by: "Entry A was caused by B (e.g. bug caused by architecture decision)",
         solved_by: "Decision or issue A was resolved by B (e.g. verified error_fix)",
@@ -154,6 +188,8 @@ export function describeKnowledgeSchema(db: Database): Record<string, unknown> {
       code_knowledge_severities: KB_SEVERITIES,
       global_rule_categories: GLOBAL_RULE_CATEGORIES,
       global_rule_enforcements: GLOBAL_RULE_ENFORCEMENTS,
+      design_system_categories: DESIGN_SYSTEM_CATEGORIES,
+      design_system_category_aliases: DESIGN_SYSTEM_CATEGORY_ALIASES,
     },
     harness_presets: Object.values(HARNESS_FILE_PRESETS).map((p) => ({
       profile: p.profile,

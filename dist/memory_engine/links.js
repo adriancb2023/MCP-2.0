@@ -50,6 +50,17 @@ export function resolveNodesBatch(db, ids) {
             project_id: null,
         });
     }
+    for (const row of db.conn
+        .prepare(`SELECT id, category, title FROM design_system_entries WHERE id IN (${ph})`)
+        .all(...unique)) {
+        map.set(row.id, {
+            id: row.id,
+            table: "design_system_entries",
+            kind: row.category,
+            title: row.title,
+            project_id: null,
+        });
+    }
     return map;
 }
 /** Create a typed link after validating relation and verifying both endpoints exist. */
@@ -68,11 +79,11 @@ export function createValidatedLink(db, fromId, toId, relation) {
     const nodes = resolveNodesBatch(db, [cleanFrom, cleanTo]);
     const fromNode = nodes.get(cleanFrom);
     if (!fromNode) {
-        throw new Error(`Source node ${JSON.stringify(cleanFrom)} not found in memory_entries, code_knowledge, or global_rules.`);
+        throw new Error(`Source node ${JSON.stringify(cleanFrom)} not found in memory_entries, code_knowledge, global_rules, or design_system_entries.`);
     }
     const toNode = nodes.get(cleanTo);
     if (!toNode) {
-        throw new Error(`Target node ${JSON.stringify(cleanTo)} not found in memory_entries, code_knowledge, or global_rules.`);
+        throw new Error(`Target node ${JSON.stringify(cleanTo)} not found in memory_entries, code_knowledge, global_rules, or design_system_entries.`);
     }
     db.conn
         .prepare(`INSERT OR IGNORE INTO knowledge_links (from_id, to_id, relation, created_at)

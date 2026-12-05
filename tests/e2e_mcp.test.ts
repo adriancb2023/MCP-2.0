@@ -782,3 +782,217 @@ test("e2e global_rules, memory://schema, memory://rules, and knowledge_links wor
     await client.close();
   }
 });
+
+test("e2e stdio server supports Design System RAG across unbound Design mode and Dev workspace handoff", async () => {
+  const dir = makeTempDir("mcp2-e2e-ds-");
+  const designDbPath = path.join(dir, "design_knowledge.db");
+  const devDbPath = path.join(dir, "dev_knowledge.db");
+  const devWs = path.join(dir, "dev-frontend");
+  fs.mkdirSync(devWs, { recursive: true });
+  fs.writeFileSync(
+    path.join(devWs, "package.json"),
+    JSON.stringify({ name: "dev-frontend", dependencies: { react: "^19.0.0" } }),
+    "utf8"
+  );
+
+  const settings = loadSettings({ dbPath: designDbPath });
+  const cliJs = path.join(settings.packageRoot, "dist", "cli.js");
+
+  // Phase 1: Design Team in unbound mode (no --workspace, non-project cwd)
+  const designClient = new Client({ name: "design-team-client", version: "0.1.0" });
+  const designTransport = new StdioClientTransport({
+    command: process.execPath,
+    args: [cliJs, "--transport", "stdio", "--db", designDbPath],
+    cwd: os.homedir(),
+  });
+  await designClient.connect(designTransport);
+
+  let exportedYaml = "";
+  try {
+    const setupRes = await designClient.callTool({
+      name: "execute",
+      arguments: {
+        ops: [
+          {
+            op: "design_system.configure",
+            system_slug: "kora-ds",
+            name: "Kora Design System",
+            version: "1.2.0",
+            owner_team: "Product Design",
+            description: "Sistema de diseño compartido",
+            principles: ["Contraste WCAG AA mínimo", "Tokens semánticos primero"],
+          },
+          {
+            op: "design_system.upsert",
+            system_slug: "kora-ds",
+            entries: [
+              {
+                category: "color",
+                title: "Colores Marca Kora",
+                summary: "Indigo primario #4F46E5 y superficie neutra #F8FAFC.",
+                tokens: {
+                  "color.brand.primary": "#4F46E5",
+                  "color.surface.canvas": "#F8FAFC",
+                },
+                dos: ["Usar color.brand.primary en el CTA principal"],
+                donts: ["No inventar hexadecimales fuera de tokens"],
+                tags: ["color", "brand", "tokens"],
+              },
+              {
+                category: "component",
+                title: "Botón Primario Kora",
+                summary: "Botón sólido altura 40px, padding 16px y border-radius 8px.",
+                content: "Debe incluir focus-visible 2px y estado disabled accesible.",
+                tokens: {
+                  "button.primary.height": "40px",
+                  "button.primary.radius": "8px",
+                },
+                tags: ["button", "component", "a11y"],
+              },
+            ],
+          },
+        ],
+      },
+    });
+    assert.notEqual(setupRes.isError, true);
+    const setupPayload = JSON.parse(String((setupRes.content[0] as { text?: string }).text)) as {
+      results: Array<{ op: string; count?: number; entries?: Array<{ id: string }> }>;
+    };
+    assert.equal(setupPayload.results[1]?.op, "design_system.upsert");
+    assert.equal(setupPayload.results[1]?.count, 2);
+
+    // Check memory://design-system resource and design-system prompt
+    const dsResource = await designClient.readResource({ uri: "memory://design-system" });
+    const dsResourceText = String((dsResource.contents[0] as { text?: string }).text);
+    const dsCatalog = JSON.parse(dsResourceText) as {
+      configured: boolean;
+      active_system?: { slug: string; name: string };
+      total_entries: number;
+    };
+    assert.equal(dsCatalog.configured, true);
+    assert.equal(dsCatalog.active_system?.slug, "kora-ds");
+    assert.equal(dsCatalog.total_entries, 2);
+
+    const dsPrompt = await designClient.getPrompt({
+      name: "design-system",
+      arguments: { topic: "colores" },
+    });
+    const dsPromptText = String((dsPrompt.messages[0]?.content as { text?: string }).text);
+    assert.ok(dsPromptText.includes("memory://design-system"));
+    assert.ok(dsPromptText.includes("design_system.upsert"));
+
+    // Unbound RAG search should NOT return workspace_hint or workspace_status for target="design_system"
+    const unboundSearch = await designClient.callTool({
+      name: "search",
+      arguments: {
+        target: "design_system",
+        query: "Botón Primario radius 8px",
+        detail_level: "full",
+        limit: 5,
+      },
+    });
+    const unboundPayload = JSON.parse(
+      String((unboundSearch.content[0] as { text?: string }).text)
+    ) as {
+      workspace_hint?: unknown;
+      workspace_status?: unknown;
+      hits: Array<{ title: string; tokens?: Record<string, unknown> }>;
+    };
+    assert.equal(unboundPayload.workspace_hint, undefined);
+    assert.equal(unboundPayload.workspace_status, undefined);
+    assert.ok(unboundPayload.hits.some((h) => h.title === "Botón Primario Kora"));
+
+    // Unbound export returns portable YAML & readable Markdown inline
+    const exportRes = await designClient.callTool({
+      name: "execute",
+      arguments: {
+        ops: [
+          { op: "design_system.export", system_slug: "kora-ds", fmt: "yaml", path: "design-system.yaml" },
+          { op: "design_system.export", system_slug: "kora-ds", fmt: "md", path: "design-system.md" },
+        ],
+      },
+    });
+    assert.notEqual(exportRes.isError, true);
+    const exportPayload = JSON.parse(String((exportRes.content[0] as { text?: string }).text)) as {
+      results: Array<{ fmt: string; content?: string; entries_count: number }>;
+    };
+    exportedYaml = String(exportPayload.results[0]?.content ?? "");
+    const exportedMd = String(exportPayload.results[1]?.content ?? "");
+    assert.ok(
+      exportedYaml.includes("kind: design_system_pack"),
+      `Unexpected exportPayload: ${JSON.stringify(exportPayload)}`
+    );
+    assert.ok(
+      exportedMd.includes("# Kora Design System (v1.2.0)"),
+      `Unexpected md exportPayload: ${JSON.stringify(exportPayload)}`
+    );
+  } finally {
+    await designClient.close();
+  }
+
+  // Phase 2: Dev Team imports bundle into second fresh DB + project workspace mode
+  const devClient = new Client({ name: "dev-team-client", version: "0.1.0" });
+  const devTransport = new StdioClientTransport({
+    command: process.execPath,
+    args: [cliJs, "--transport", "stdio", "--db", devDbPath, "--workspace", devWs],
+  });
+  await devClient.connect(devTransport);
+
+  try {
+    const devOpsRes = await devClient.callTool({
+      name: "execute",
+      arguments: {
+        workspace_root: devWs,
+        ops: [
+          {
+            op: "design_system.import",
+            content: exportedYaml,
+            source_name: "design-system.yaml",
+          },
+          {
+            op: "design_system.export",
+            system_slug: "kora-ds",
+            fmt: "yaml",
+            path: "@docs/design-system.yaml",
+          },
+          {
+            op: "design_system.export",
+            system_slug: "kora-ds",
+            fmt: "md",
+            path: "@docs/design-system.md",
+          },
+        ],
+      },
+    });
+    assert.notEqual(devOpsRes.isError, true);
+    const devOpsPayload = JSON.parse(String((devOpsRes.content[0] as { text?: string }).text)) as {
+      results: Array<{ format_detected?: string; created?: number; status: string }>;
+    };
+    assert.equal(devOpsPayload.results[0]?.format_detected, "design_system_pack");
+    assert.equal(devOpsPayload.results[0]?.created, 2);
+    assert.ok(fs.existsSync(path.join(devWs, "docs", "design-system.yaml")));
+    assert.ok(fs.existsSync(path.join(devWs, "docs", "design-system.md")));
+
+    const devSearch = await devClient.callTool({
+      name: "search",
+      arguments: {
+        target: "design_system",
+        workspace_root: devWs,
+        query: "#4F46E5 brand primary",
+        detail_level: "full",
+        limit: 5,
+      },
+    });
+    const devSearchPayload = JSON.parse(
+      String((devSearch.content[0] as { text?: string }).text)
+    ) as {
+      hits: Array<{ title: string; tokens?: Record<string, unknown>; dos_donts?: { do?: string[] } }>;
+    };
+    assert.ok(devSearchPayload.hits.length >= 1);
+    assert.equal(devSearchPayload.hits[0]?.title, "Colores Marca Kora");
+    assert.equal(devSearchPayload.hits[0]?.tokens?.["color.brand.primary"], "#4F46E5");
+    assert.ok(Array.isArray(devSearchPayload.hits[0]?.dos_donts?.do));
+  } finally {
+    await devClient.close();
+  }
+});
