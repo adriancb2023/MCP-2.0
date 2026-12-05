@@ -22,27 +22,45 @@ import {
   type SettingsOverrides,
 } from "./config.js";
 import { patchMarkdownSection } from "./docs_engine/md_patcher.js";
+import { patchYamlFromMarkdownSection, toYamlTargetPath } from "./docs_engine/md_to_yaml.js";
 import { TemplateEngine } from "./docs_engine/templates.js";
-import { patchJsonFile, type PatchChange, patchYamlFile } from "./docs_engine/yaml_patcher.js";
+import { type PatchChange, patchYamlFile } from "./docs_engine/yaml_patcher.js";
+import {
+  extractFilePolicy,
+  getHarnessPreset,
+  normalizeHarnessProfile,
+  type PolicyCheckResult,
+  resolveDocWritePolicy,
+  validateManagedExtensions,
+} from "./file_policy.js";
+import { applyHarnessConfigs } from "./harness_adapters.js";
 import { AutoCapture } from "./memory_engine/auto_capture.js";
 import { CodeKnowledgeBase } from "./memory_engine/code_kb.js";
 import { Database } from "./memory_engine/db.js";
 import { countPendingEmbeddings, queryVectorsLazily } from "./memory_engine/embedders.js";
 import { MemoryExporter } from "./memory_engine/exporter.js";
 import { HybridSearchEngine } from "./memory_engine/hybrid_search.js";
+import { GlobalRulesStore } from "./memory_engine/global_rules.js";
 import { MemoryStore } from "./memory_engine/memory_store.js";
+import { describeKnowledgeSchema } from "./memory_engine/schema_info.js";
 
 export const CAPABILITIES_CATALOG: Array<{ op: string; args: string }> = [
-  { op: "doc.create", args: "template, path, vars, overwrite?" },
-  { op: "yaml.patch", args: "path, changes[{action,key,value?,unique?}], validate_schema?" },
-  { op: "md.section", args: "path, section, content, mode?, level?" },
-  { op: "json.patch", args: "path, changes[{action,key,value?,unique?}], validate_schema?" },
+  { op: "doc.create", args: "template? | content?, path (.yaml|.yml|.md; .json/.mdc -> .yaml), vars?, overwrite?" },
+  { op: "yaml.patch", args: "path (.yaml|.yml; .json/.mdc/.md -> .yaml), changes[{action,key,value?,unique?}], validate_schema?" },
+  { op: "md.section", args: "path (.md keeps Markdown; .yaml/.yml patches YAML section), section, content, mode?, level?" },
+  { op: "json.patch", args: "path (.json -> auto-converted to .yaml), changes[{action,key,value?,unique?}], validate_schema?" },
   {
     op: "memory.upsert",
     args: "kind, title, summary, project_id?, details?, tags?, source_files?",
   },
   { op: "memory.supersede", args: "old_id, title, summary, kind?, tags?" },
-  { op: "memory.link", args: "from_id, to_id, relation" },
+  { op: "memory.link", args: "from_id, to_id, relation (caused_by|solved_by|supersedes|relates_to|enforced_by)" },
+  {
+    op: "rule.upsert",
+    args: "title, instruction, rule_key?, category?, enforcement?, priority?, applies_to_harnesses?, applies_to_extensions?, enabled?, tags?",
+  },
+  { op: "rule.toggle", args: "id | rule_key, enabled" },
+  { op: "rule.delete", args: "id | rule_key" },
   {
     op: "knowledge.record",
     args: "kind, title, solution, scope?, language?, framework?, severity?, symptom?, root_cause?, verified_with?, tags?",
@@ -51,7 +69,7 @@ export const CAPABILITIES_CATALOG: Array<{ op: string; args: string }> = [
   { op: "memory.export_docs", args: "path, dataset?, project_id?, fmt?" },
   {
     op: "workspace.configure",
-    args: "docs_dir?, managed_extensions?, auto_capture?, harness_profile?",
+    args: "docs_dir?, managed_extensions?, blocked_extensions?, allowed_paths?, blocked_paths?, preferred_format?, apply_preset?, sync_rules?, auto_capture?, harness_profile?",
   },
   { op: "workspace.bootstrap", args: "harness?, project_id?, npx_package?" },
   { op: "knowledge.reindex_embeddings", args: "provider?, model?, force?, wait?" },
@@ -96,6 +114,7 @@ export interface MCP2Context {
   db: Database;
   memory: MemoryStore;
   kb: CodeKnowledgeBase;
+  rules: GlobalRulesStore;
   templates: TemplateEngine;
   exporter: MemoryExporter;
   autoCapture: AutoCapture;
@@ -108,6 +127,7 @@ export async function createContext(overrides: SettingsOverrides = {}): Promise<
   const db = new Database(settings.dbPath);
   const memory = new MemoryStore(db);
   const kb = new CodeKnowledgeBase(db);
+  const rules = new GlobalRulesStore(db);
   const templates = new TemplateEngine(settings.templatesDir, settings.customTemplatesDir);
   const exporter = new MemoryExporter(db, templates);
   const autoCapture = new AutoCapture(memory, kb);
@@ -135,6 +155,7 @@ export async function createContext(overrides: SettingsOverrides = {}): Promise<
     db,
     memory,
     kb,
+    rules,
     templates,
     exporter,
     autoCapture,
@@ -150,6 +171,29 @@ function resolveDocPath(rawPath: string, docsDir: string): string {
     return cleanDocs ? `${cleanDocs}/${suffix}` : suffix;
   }
   return rawPath;
+}
+
+function guardFilePolicy(
+  relPath: string,
+  prefs: Record<string, unknown>,
+  opName: string
+): { verdict: PolicyCheckResult; blocked: Record<string, unknown> | null } {
+  const policy = extractFilePolicy(prefs);
+  const verdict = resolveDocWritePolicy(relPath, policy);
+  if (verdict.allowed) {
+    return { verdict, blocked: null };
+  }
+  return {
+    verdict,
+    blocked: {
+      op: opName,
+      status: "blocked",
+      path: relPath,
+      rule: verdict.rule,
+      reason: verdict.reason,
+      file_policy: policy,
+    },
+  };
 }
 
 function maybeAutoCapture(
@@ -210,17 +254,26 @@ function runOp(
 
   switch (opName) {
     case "doc.create": {
+      const targetPath = resolveDocPath(String(item.path ?? ""), docsDir);
+      const { verdict, blocked } = guardFilePolicy(targetPath, prefs, "doc.create");
+      if (blocked) return blocked;
+
       const template = String(item.template ?? "");
       const variables = (item.vars as Record<string, unknown>) ?? {};
       const res = ctx.templates.createFile({
         workspaceRoot: wsRoot!,
-        path: resolveDocPath(String(item.path ?? ""), docsDir),
-        template,
+        path: targetPath,
+        template: template || undefined,
+        content: typeof item.content === "string" ? item.content : undefined,
         vars: variables,
         extraDirs: extraTemplateDirs,
         overwrite: Boolean(item.overwrite ?? false),
         dryRun,
       });
+      if (verdict.convertedFrom && !res.converted_from) {
+        res.converted_from = verdict.convertedFrom;
+        res.conversion = verdict.conversion;
+      }
       return maybeAutoCapture(
         ctx,
         item,
@@ -234,14 +287,29 @@ function runOp(
     }
 
     case "yaml.patch": {
+      const targetPath = resolveDocPath(String(item.path ?? ""), docsDir);
+      const { yamlPath, convertedFrom: mdOrJsonSrc, conversion: yamlConv } = toYamlTargetPath(targetPath);
+      const preCheck = guardFilePolicy(targetPath, prefs, "yaml.patch");
+      if (preCheck.blocked && (preCheck.verdict.rule === "blocked_paths" || preCheck.verdict.rule === "yaml_or_md_only")) {
+        return preCheck.blocked;
+      }
+      const { verdict, blocked } = guardFilePolicy(yamlPath, prefs, "yaml.patch");
+      if (blocked) return blocked;
+
+      const legacySourcePath = mdOrJsonSrc ?? preCheck.verdict.convertedFrom ?? verdict.convertedFrom ?? null;
       const res = patchYamlFile({
         workspaceRoot: wsRoot!,
-        path: resolveDocPath(String(item.path ?? ""), docsDir),
+        path: verdict.outputPath!,
+        legacySourcePath,
         changes: (item.changes as PatchChange[]) ?? [],
         createIfMissing: item.create_if_missing !== false,
         validateSchema: (item.validate_schema as string | undefined) ?? null,
         dryRun,
       });
+      if (mdOrJsonSrc && !res.converted_from) {
+        res.converted_from = mdOrJsonSrc;
+        res.conversion = yamlConv;
+      }
       return maybeAutoCapture(
         ctx,
         item,
@@ -254,9 +322,18 @@ function runOp(
     }
 
     case "json.patch": {
-      const res = patchJsonFile({
+      const targetPath = resolveDocPath(String(item.path ?? ""), docsDir);
+      const { verdict, blocked } = guardFilePolicy(targetPath, prefs, "json.patch");
+      if (blocked) return blocked;
+
+      const { yamlPath } = toYamlTargetPath(verdict.outputPath!);
+      const yamlCheck = guardFilePolicy(yamlPath, prefs, "json.patch");
+      if (yamlCheck.blocked) return yamlCheck.blocked;
+
+      const res = patchYamlFile({
         workspaceRoot: wsRoot!,
-        path: resolveDocPath(String(item.path ?? ""), docsDir),
+        path: yamlCheck.verdict.outputPath!,
+        legacySourcePath: verdict.convertedFrom ?? targetPath,
         changes: (item.changes as PatchChange[]) ?? [],
         createIfMissing: item.create_if_missing !== false,
         validateSchema: (item.validate_schema as string | undefined) ?? null,
@@ -274,16 +351,36 @@ function runOp(
     }
 
     case "md.section": {
-      const res = patchMarkdownSection({
-        workspaceRoot: wsRoot!,
-        path: resolveDocPath(String(item.path ?? ""), docsDir),
-        section: String(item.section ?? ""),
-        content: String(item.content ?? ""),
-        mode: String(item.mode ?? "upsert"),
-        level: Number(item.level ?? 2),
-        createIfMissing: item.create_if_missing !== false,
-        dryRun,
-      });
+      const targetPath = resolveDocPath(String(item.path ?? ""), docsDir);
+      const { verdict, blocked } = guardFilePolicy(targetPath, prefs, "md.section");
+      if (blocked) return blocked;
+
+      const res =
+        verdict.outputFormat === "yaml"
+          ? patchYamlFromMarkdownSection({
+              workspaceRoot: wsRoot!,
+              yamlPath: verdict.outputPath!,
+              legacySourcePath: verdict.convertedFrom ?? null,
+              section: String(item.section ?? ""),
+              content: String(item.content ?? ""),
+              mode: String(item.mode ?? "upsert"),
+              createIfMissing: item.create_if_missing !== false,
+              dryRun,
+            })
+          : patchMarkdownSection({
+              workspaceRoot: wsRoot!,
+              path: verdict.outputPath!,
+              section: String(item.section ?? ""),
+              content: String(item.content ?? ""),
+              mode: String(item.mode ?? "upsert"),
+              level: typeof item.level === "number" ? item.level : undefined,
+              createIfMissing: item.create_if_missing !== false,
+              dryRun,
+            });
+      if (verdict.convertedFrom && !res.converted_from) {
+        res.converted_from = verdict.convertedFrom;
+        res.conversion = verdict.conversion;
+      }
       return maybeAutoCapture(
         ctx,
         item,
@@ -378,34 +475,143 @@ function runOp(
       return { op: "knowledge.bump", status: "ok", ...res };
     }
 
-    case "memory.export_docs":
-      return ctx.exporter.exportDocs({
+    case "memory.export_docs": {
+      const targetPath = resolveDocPath(String(item.path ?? ""), docsDir);
+      const { verdict, blocked } = guardFilePolicy(targetPath, prefs, "memory.export_docs");
+      if (blocked) return blocked;
+
+      const res = ctx.exporter.exportDocs({
         workspaceRoot: wsRoot!,
-        path: String(item.path ?? ""),
+        path: verdict.outputPath!,
         dataset: String(item.dataset ?? "decisions"),
         projectId: item.project_id === undefined ? pid : (item.project_id as string | null),
-        fmt: String(item.fmt ?? "md"),
+        fmt: item.fmt !== undefined ? String(item.fmt) : verdict.outputFormat,
         dryRun,
       });
+      if (verdict.convertedFrom && !res.converted_from) {
+        res.converted_from = verdict.convertedFrom;
+        res.conversion = verdict.conversion;
+      }
+      return res;
+    }
 
     case "workspace.configure": {
       if (dryRun) {
         return { op: "workspace.configure", status: "dry_run", project_id: pid };
       }
       const targetPid = String(item.project_id ?? pid ?? deriveProjectId(wsRoot!));
+      const requestedHarness =
+        item.harness_profile !== undefined
+          ? normalizeHarnessProfile(String(item.harness_profile))
+          : undefined;
+      const preset = requestedHarness ? getHarnessPreset(requestedHarness) : null;
+      const usePreset = Boolean(item.apply_preset && preset);
+
+      const managedExtensions = Array.isArray(item.managed_extensions)
+        ? validateManagedExtensions(item.managed_extensions.map((x) => String(x)))
+        : usePreset
+          ? preset!.managed_extensions
+          : undefined;
+      const blockedExtensions = Array.isArray(item.blocked_extensions)
+        ? item.blocked_extensions.map((x) => String(x))
+        : usePreset
+          ? preset!.blocked_extensions
+          : undefined;
+      const allowedPaths = Array.isArray(item.allowed_paths)
+        ? item.allowed_paths.map((x) => String(x))
+        : usePreset
+          ? preset!.allowed_paths
+          : undefined;
+      const blockedPaths = Array.isArray(item.blocked_paths)
+        ? item.blocked_paths.map((x) => String(x))
+        : usePreset
+          ? preset!.blocked_paths
+          : undefined;
+
       const updatedPrefs = ctx.db.upsertWorkspacePrefs({
         projectId: targetPid,
         workspaceRoot: wsRoot!,
-        harnessProfile: item.harness_profile as string | undefined,
+        harnessProfile: requestedHarness,
         docsDir: item.docs_dir as string | undefined,
-        managedExtensions: Array.isArray(item.managed_extensions)
-          ? item.managed_extensions.map((x) => String(x))
-          : undefined,
+        managedExtensions,
+        blockedExtensions,
+        allowedPaths,
+        blockedPaths,
+        preferredFormat:
+          item.preferred_format !== undefined
+            ? (item.preferred_format as string | null)
+            : usePreset
+              ? preset!.preferred_format
+              : undefined,
         autoCapture:
           typeof item.auto_capture === "boolean" ? item.auto_capture : undefined,
         configured: true,
       });
-      return { op: "workspace.configure", status: "ok", prefs: updatedPrefs };
+
+      const activePolicy = extractFilePolicy(updatedPrefs);
+      let syncedFiles: string[] | undefined;
+      if (item.sync_rules) {
+        const syncRes = applyHarnessConfigs({
+          workspaceRoot: wsRoot!,
+          serverPackageRoot: ctx.settings.packageRoot,
+          dbPath: ctx.db.dbPath,
+          projectId: targetPid,
+          harness: String(item.sync_harness ?? "auto"),
+          scope: "project",
+          filePolicy: activePolicy,
+        });
+        syncedFiles = syncRes.generated_files;
+      }
+
+      return {
+        op: "workspace.configure",
+        status: "ok",
+        prefs: updatedPrefs,
+        file_policy: activePolicy,
+        preset_notes: getHarnessPreset(activePolicy.harness_profile).format_notes,
+        ...(syncedFiles ? { synced_harness_files: syncedFiles } : {}),
+      };
+    }
+
+    case "rule.upsert": {
+      if (dryRun) {
+        return { op: "rule.upsert", status: "dry_run", title: item.title };
+      }
+      const res = ctx.rules.upsert({
+        ruleKey: (item.rule_key as string | undefined) ?? null,
+        category: (item.category as string | undefined) ?? "general",
+        title: String(item.title ?? ""),
+        instruction: String(item.instruction ?? ""),
+        appliesToHarnesses: Array.isArray(item.applies_to_harnesses)
+          ? item.applies_to_harnesses.map((x) => String(x))
+          : null,
+        appliesToExtensions: Array.isArray(item.applies_to_extensions)
+          ? item.applies_to_extensions.map((x) => String(x))
+          : null,
+        enforcement: (item.enforcement as string | undefined) ?? "guideline",
+        priority: typeof item.priority === "number" ? item.priority : undefined,
+        enabled: typeof item.enabled === "boolean" ? item.enabled : true,
+        tags: Array.isArray(item.tags) ? item.tags.map((x) => String(x)) : null,
+      });
+      return { op: "rule.upsert", status: "ok", ...res };
+    }
+
+    case "rule.toggle": {
+      const keyOrId = String(item.id ?? item.rule_key ?? "");
+      if (dryRun) {
+        return { op: "rule.toggle", status: "dry_run", target: keyOrId, enabled: Boolean(item.enabled) };
+      }
+      const res = ctx.rules.toggle(keyOrId, Boolean(item.enabled));
+      return { op: "rule.toggle", status: "ok", ...res };
+    }
+
+    case "rule.delete": {
+      const keyOrId = String(item.id ?? item.rule_key ?? "");
+      if (dryRun) {
+        return { op: "rule.delete", status: "dry_run", target: keyOrId };
+      }
+      const res = ctx.rules.remove(keyOrId);
+      return { op: "rule.delete", status: "ok", ...res };
     }
 
     case "workspace.bootstrap":
@@ -510,8 +716,8 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
       },
       instructions:
         "Use `search` before debugging errors, scanning configs, or authoring docs from scratch. " +
-        "Use `execute` (batch `ops[]`) to create/patch .md/.yaml/.json files via templates/AST patches " +
-        "and persist verified fixes or decisions (`memory.upsert`, `knowledge.record`). " +
+        "Use `execute` (batch `ops[]`) for files (`doc.create`, `md.section`, `yaml.patch`, `json.patch`): " +
+        "`mcp2-core` only writes `.yaml`/`.yml` and `.md` on disk (`.json`/`.mdc` inputs convert to `.yaml`). " +
         "Pass `workspace_root` if your client does not expose MCP roots.",
     }
   );
@@ -595,6 +801,10 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
       return { workspaceRoot: chosen, source: "mcp_roots", roots };
     }
 
+    if (!isLikelySystemOrHomeDir(ctx.settings.defaultWorkspace)) {
+      return { workspaceRoot: ctx.settings.defaultWorkspace, source: "cwd", roots };
+    }
+
     if (opts.projectIdHint) {
       const dbProj = ctx.db.conn
         .prepare("SELECT root_path FROM projects WHERE id = ?")
@@ -606,10 +816,6 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
       ) {
         return { workspaceRoot: path.resolve(dbProj.root_path), source: "db_project", roots };
       }
-    }
-
-    if (!isLikelySystemOrHomeDir(ctx.settings.defaultWorkspace)) {
-      return { workspaceRoot: ctx.settings.defaultWorkspace, source: "cwd", roots };
     }
 
     return { workspaceRoot: null, source: "unbound", roots };
@@ -630,7 +836,17 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
       },
       inputSchema: z.object({
         target: z
-          .enum(["memory", "code_knowledge", "all", "capabilities", "templates", "projects"])
+          .enum([
+            "memory",
+            "code_knowledge",
+            "rules",
+            "all",
+            "capabilities",
+            "templates",
+            "projects",
+            "policy",
+            "schema",
+          ])
           .default("all"),
         query: z.string().default(""),
         project_id: optionalString(),
@@ -643,6 +859,7 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
         status: z.enum(["active", "all"]).default("active"),
         mode: z.enum(["auto", "fts", "hybrid", "semantic"]).default("auto"),
         detail_level: z.enum(["compact", "full"]).default("compact"),
+        include_links: z.boolean().default(false),
         limit: z.number().int().min(1).max(30).default(5),
       }),
     },
@@ -663,6 +880,8 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
       const scan = wsRes.workspaceRoot ? scanWorkspaceStack(wsRes.workspaceRoot) : null;
 
       let payload: Record<string, unknown>;
+      const activePolicy = boot?.prefs ? extractFilePolicy(boot.prefs) : null;
+
       if (args.target === "templates") {
         const q = args.query.trim().toLowerCase();
         let items = ctx.templates.catalog(scan?.template_dirs ?? []);
@@ -673,9 +892,86 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
               String(t.description).toLowerCase().includes(q)
           );
         }
+        if (activePolicy) {
+          const preset = getHarnessPreset(activePolicy.harness_profile);
+          items = items.map((t) => {
+            const ext = String(t.ext ?? ".md").toLowerCase();
+            const allowedByPolicy =
+              !activePolicy.blocked_extensions.includes(ext) &&
+              (activePolicy.managed_extensions.length === 0 ||
+                activePolicy.managed_extensions.includes(ext));
+            const harnesses = Array.isArray(t.harnesses) ? (t.harnesses as string[]) : [];
+            const recommended =
+              harnesses.includes(activePolicy.harness_profile) ||
+              preset.recommended_templates.includes(String(t.template));
+            return {
+              ...t,
+              allowed_by_policy: allowedByPolicy,
+              recommended_for_harness: recommended,
+            };
+          });
+          if (!q) {
+            items.sort(
+              (a, b) =>
+                Number(Boolean(b.allowed_by_policy)) - Number(Boolean(a.allowed_by_policy)) ||
+                Number(Boolean(b.recommended_for_harness)) -
+                  Number(Boolean(a.recommended_for_harness))
+            );
+          }
+        }
         payload = {
           templates: items.slice(0, Math.max(1, Math.min(args.limit, ctx.settings.maxSearchLimit))),
+          total_available: items.length,
+          ...(activePolicy ? { file_policy: activePolicy } : {}),
         };
+      } else if (args.target === "policy") {
+        const harnessForRules = activePolicy?.harness_profile ?? (args.framework ?? null);
+        const applicableRules = ctx.rules.list({
+          harness: harnessForRules,
+          enabledOnly: true,
+          detailLevel: args.detail_level,
+          includeLinks: args.include_links,
+          limit: 15,
+        });
+        if (activePolicy) {
+          const preset = getHarnessPreset(activePolicy.harness_profile);
+          payload = {
+            configured: Boolean(boot?.prefs.configured),
+            file_policy: activePolicy,
+            preset_notes: preset.format_notes,
+            recommended_templates: preset.recommended_templates,
+            ...(applicableRules.length > 0 ? { active_global_rules: applicableRules } : {}),
+          };
+        } else {
+          const preset = getHarnessPreset(args.language ?? "generic");
+          payload = {
+            configured: false,
+            workspace_status: "unbound",
+            default_preset: preset,
+            ...(applicableRules.length > 0 ? { active_global_rules: applicableRules } : {}),
+          };
+        }
+      } else if (args.target === "rules") {
+        const rules = ctx.rules.list({
+          query: args.query,
+          categories: args.kinds ?? null,
+          harness:
+            args.scope === "global"
+              ? null
+              : (args.framework ?? activePolicy?.harness_profile ?? null),
+          extension: args.language ?? null,
+          tags: args.tags ?? null,
+          enabledOnly: args.status !== "all",
+          detailLevel: args.detail_level,
+          includeLinks: args.include_links,
+          limit: args.limit,
+        });
+        payload = {
+          global_rules: rules,
+          total: rules.length,
+        };
+      } else if (args.target === "schema") {
+        payload = describeKnowledgeSchema(ctx.db);
       } else if (args.target === "capabilities") {
         const q = args.query.trim().toLowerCase();
         let items = CAPABILITIES_CATALOG;
@@ -717,8 +1013,24 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
           status: args.status,
           mode: args.mode,
           detailLevel: args.detail_level,
+          includeLinks: args.include_links,
           limit: args.limit,
         });
+
+        if (args.target === "all") {
+          const matchingRules = ctx.rules.list({
+            query: args.query,
+            harness: activePolicy?.harness_profile ?? null,
+            tags: args.tags ?? null,
+            enabledOnly: args.status !== "all",
+            detailLevel: args.detail_level,
+            includeLinks: args.include_links,
+            limit: Math.min(args.limit, 5),
+          });
+          if (matchingRules.length > 0) {
+            payload.global_rules = matchingRules;
+          }
+        }
       }
 
       if (boot?.projectId) {
@@ -726,9 +1038,14 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
         payload.workspace_source = wsRes.source;
       }
 
-      if (boot?.onboarding) {
+      if (boot?.onboarding && args.target !== "schema") {
         payload.onboarding = boot.onboarding;
-      } else if (!wsRes.workspaceRoot && args.target !== "projects") {
+      } else if (
+        !wsRes.workspaceRoot &&
+        args.target !== "projects" &&
+        args.target !== "schema" &&
+        args.target !== "rules"
+      ) {
         const idx = ctx.memory.getIndex();
         const known = ((idx.projects as Array<Record<string, unknown>>) ?? [])
           .slice(0, 8)
@@ -750,8 +1067,8 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
     {
       title: "Execute Batch Operations",
       description:
-        "Execute batched operations on files (.md, .yaml, .json), project memory, " +
-        "code knowledge base, harness config (`workspace.bootstrap`), or embeddings reindex. " +
+        "Execute batched operations (`doc.create`, `md.section`, `yaml.patch`, `json.patch` writing only `.yaml`/`.yml` and `.md`), " +
+        "project memory, global rules, code knowledge links, harness config, or embeddings reindex. " +
         "Call search(target='capabilities') for full op schemas.",
       annotations: {
         readOnlyHint: false,
@@ -768,6 +1085,7 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
                 .describe(
                   "doc.create | yaml.patch | md.section | json.patch | memory.upsert | " +
                     "memory.supersede | memory.link | knowledge.record | knowledge.bump | " +
+                    "rule.upsert | rule.toggle | rule.delete | " +
                     "memory.export_docs | workspace.configure | workspace.bootstrap | knowledge.reindex_embeddings"
                 ),
             })
@@ -844,11 +1162,15 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
         }
       }
 
+      const blockedCount = results.filter((r) => r.status === "blocked").length;
       const payload: Record<string, unknown> = {
         project_id: projectId,
         workspace_source: wsRes.source,
         results,
       };
+      if (blockedCount > 0) {
+        payload.policy_blocked_count = blockedCount;
+      }
       if (seededEntries.length > 0) {
         payload.bootstrapped_entries = seededEntries;
       }
@@ -858,6 +1180,7 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
 
       return {
         content: [{ type: "text", text: JSON.stringify(payload) }],
+        ...(blockedCount > 0 ? { isError: true } : {}),
       };
     }
   );
@@ -921,7 +1244,7 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
     "templates-catalog",
     "templates://catalog",
     {
-      description: "Available Eta templates for .md, .yaml, and .json document generation.",
+      description: "Available Eta templates (render `.yaml`/`.yml` natively or `.md` documentation).",
       mimeType: "application/json",
     },
     async (uri) => ({
@@ -930,6 +1253,44 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
           uri: uri.href,
           mimeType: "application/json",
           text: JSON.stringify({ templates: ctx.templates.catalog() }),
+        },
+      ],
+    })
+  );
+
+  server.registerResource(
+    "memory-rules",
+    "memory://rules",
+    {
+      description: "Project-independent global rules applied across all repositories and harnesses.",
+      mimeType: "application/json",
+    },
+    async (uri) => ({
+      contents: [
+        {
+          uri: uri.href,
+          mimeType: "application/json",
+          text: JSON.stringify({
+            global_rules: ctx.rules.list({ enabledOnly: true, limit: 50 }),
+          }),
+        },
+      ],
+    })
+  );
+
+  server.registerResource(
+    "memory-schema",
+    "memory://schema",
+    {
+      description: "SQLite tables, foreign keys, knowledge_links graph relations, and per-harness taxonomy.",
+      mimeType: "application/json",
+    },
+    async (uri) => ({
+      contents: [
+        {
+          uri: uri.href,
+          mimeType: "application/json",
+          text: JSON.stringify(describeKnowledgeSchema(ctx.db)),
         },
       ],
     })
@@ -978,11 +1339,11 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
           content: {
             type: "text",
             text:
-              `Ejecuta mcp2-core:search(target="templates"` +
+              `Ejecuta mcp2-core:search(target="policy"` +
               (workspace_root ? `, workspace_root=${JSON.stringify(workspace_root)}` : "") +
-              `). Si devuelve onboarding.needs_setup=true, pregúntame dónde guardar los docs, ` +
-              `qué extensiones delegar y si activar auto_capture, y guarda las preferencias con ` +
-              `mcp2-core:execute(ops=[{"op":"workspace.configure", ...}]).`,
+              `). Si devuelve onboarding.needs_setup=true, pregúntame qué harness/formato prefiero, ` +
+              `qué extensiones/rutas debe crear el MCP y cuáles NO, dónde guardar los docs y si activar auto_capture, ` +
+              `y guárdalo con mcp2-core:execute(ops=[{"op":"workspace.configure", "sync_rules": true, ...}]).`,
           },
         },
       ],
@@ -1018,8 +1379,8 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
   server.registerPrompt(
     "doc",
     {
-      title: "Create or Patch Doc via MCP",
-      description: "Generate or partially update .md, .yaml, or .json files via templates/AST patches.",
+      title: "Create or Patch YAML/Markdown Doc via MCP",
+      description: "Generate or partially update .yaml/.yml and .md files via templates, AST patches, and Markdown section patches.",
       argsSchema: {
         goal: z.string(),
         path: z.string().optional(),
@@ -1033,7 +1394,7 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
             type: "text",
             text:
               `Consulta primero mcp2-core:search(target="templates") y luego usa mcp2-core:execute ` +
-              `(doc.create, md.section, yaml.patch o json.patch) en lugar de escribir el archivo completo ` +
+              `(doc.create, md.section o yaml.patch; solo se escriben .yaml/.yml y .md en disco) ` +
               `para: "${goal}"` +
               (docPath ? ` (ruta sugerida: "${docPath}")` : "") +
               `.`,

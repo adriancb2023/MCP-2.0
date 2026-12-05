@@ -7,6 +7,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import {
+  extractFilePolicy,
+  type FilePolicy,
+  getHarnessPreset,
+} from "./file_policy.js";
 import { atomicWriteText, resolveSafePath } from "./security.js";
 
 export const PROJECT_DEFAULT_HARNESSES = ["claude", "cursor", "vscode", "antigravity"] as const;
@@ -45,6 +50,7 @@ export interface HarnessCtx {
   npxPackage?: string | null;
   dryRun: boolean;
   platformEnv: PlatformPathsEnv;
+  filePolicy: FilePolicy;
 }
 
 function escapeRegex(value: string): string {
@@ -473,29 +479,114 @@ function upsertDelimitedBlock(opts: {
   return opts.relPath;
 }
 
-function rulesMarkdown(projectId: string): string {
+function rulesMarkdown(projectId: string, policy: FilePolicy): string {
+  const allowedExts = policy.managed_extensions.join(", ") || "(ninguna)";
+  const blockedNote =
+    policy.blocked_extensions.length > 0
+      ? `\n- **Extensiones NO delegadas al MCP (editar directamente con el agente):** ${policy.blocked_extensions.join(", ")}.`
+      : "";
+  const allowedPathsNote =
+    policy.allowed_paths.length > 0
+      ? `\n- **Rutas permitidas en el MCP:** ${policy.allowed_paths.map((p) => `\`${p}\``).join(", ")} (carpeta docs: \`${policy.docs_dir}\`).`
+      : `\n- **Carpeta de documentación (\`@docs/\`):** \`${policy.docs_dir}\`.`;
+  const protectedNote =
+    policy.blocked_paths.length > 0
+      ? `\n- **Archivos protegidos (nunca modificar vía MCP):** ${policy.blocked_paths.map((p) => `\`${p}\``).join(", ")}.`
+      : "";
+
   return (
-    "## MCP 2.0 (`mcp2-core`) — Reglas de Ahorro de Tokens y Memoria\n\n" +
-    `- **Proyecto activo:** \`${projectId}\`\n` +
+    "## MCP 2.0 (`mcp2-core`) — Reglas YAML + Markdown, Ahorro de Tokens y Memoria\n\n" +
+    `- **Proyecto activo:** \`${projectId}\` (perfil: \`${policy.harness_profile}\`, formato: \`${policy.preferred_format ?? "yaml+md"}\`)\n` +
+    "- **Reglas globales y esquema:** consulta `mcp2-core:search` (`target=\"rules\"` o `target=\"schema\"`) " +
+    "o lee `memory://rules` y `memory://schema` al iniciar sesión.\n" +
     "- **Antes de diagnosticar errores o diseñar cambios:** consulta `mcp2-core:search` " +
     `(\`target="code_knowledge"\` o \`"memory"\`, \`project_id="${projectId}"\`).\n` +
-    "- **Para crear o editar `.md`, `.yaml`/`.yml`, `.json`:** usa siempre " +
-    "`mcp2-core:execute` (`doc.create`, `yaml.patch`, `md.section`, `json.patch`) " +
-    "en vez de escribir archivos completos inline.\n" +
-    "- **Después de resolver errores o tomar decisiones:** registra `memory.upsert` " +
-    "(`business_decision`, `structural_decision`, `convention`) o `knowledge.record` " +
-    "(`error_fix`, `test_pattern`, `lint_rule`, `antipattern`) con tags bilingües (ES/EN)."
+    `- **Para crear o editar docs y configs (${allowedExts}):** usa ` +
+    "`mcp2-core:execute` (`doc.create`, `md.section`, `yaml.patch`, `json.patch`). " +
+    "Los `.md` se guardan como `.md`, los `.yaml`/`.yml` como YAML, y los `.json`/`.mdc` (fuera de `blocked_paths`) se convierten automáticamente a `.yaml`." +
+    allowedPathsNote +
+    blockedNote +
+    protectedNote +
+    "\n- **Después de resolver errores o tomar decisiones:** registra `memory.upsert`, " +
+    "`knowledge.record`, `memory.link` (para enlazar causas/soluciones) o `rule.upsert` (regla general multi-proyecto) " +
+    "con tags bilingües (ES/EN)."
   );
 }
 
-function claudePreToolHookSource(): string {
-  return `/** Claude Code PreToolUse hook (Node.js): redirect .md/.yaml writes to mcp2-core. */
+function claudePreToolHookSource(projectId: string, dbPath: string, policy: FilePolicy): string {
+  const dbStr = path.resolve(dbPath).replace(/\\/g, "/");
+  const fallbackPolicy = {
+    managed_extensions: policy.managed_extensions.filter(
+      (e) => e === ".yaml" || e === ".yml" || e === ".md"
+    ),
+    blocked_extensions: policy.blocked_extensions,
+    allowed_paths: policy.allowed_paths,
+    blocked_paths: policy.blocked_paths,
+  };
+  return String.raw`/** Claude Code PreToolUse hook (Node.js): enforce live workspace_prefs file policy from SQLite. */
 
 import fs from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
 
-const REDIRECT_EXTENSIONS = new Set([".md", ".yaml", ".yml"]);
-const IGNORED_PARTS = new Set([".claude", ".cursor", ".vscode"]);
+const HOOK_PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+const IGNORED_PARTS = new Set([".claude", ".cursor", ".vscode", ".git", "node_modules"]);
+const IGNORED_HARNESS_FILES = new Set(["CLAUDE.md", "AGENTS.md", ".github/copilot-instructions.md"]);
+const CONVERTIBLE_TO_YAML_EXTS = new Set([".mdc"]);
+const DB_PATH = ${JSON.stringify(dbStr)};
+const PROJECT_ID = ${JSON.stringify(projectId)};
+const FALLBACK = ${JSON.stringify(fallbackPolicy)};
+
+function globMatch(relPath, pattern) {
+  const norm = relPath.split("\\").join("/").replace(/^\.\//, "");
+  const clean = String(pattern).split("\\").join("/").replace(/^\.\//, "").replace(/\/+$/, "");
+  if (!clean.includes("*") && !clean.includes("?")) {
+    const lcNorm = norm.toLowerCase();
+    const lcClean = clean.toLowerCase();
+    if (lcNorm === lcClean || lcNorm.startsWith(lcClean + "/")) return true;
+  }
+  const eff = String(pattern).endsWith("/") ? clean + "/**" : clean;
+  let rx = "^";
+  for (let i = 0; i < eff.length; i += 1) {
+    const ch = eff[i];
+    if (ch === "*" && eff[i + 1] === "*") {
+      if (eff[i + 2] === "/") {
+        rx += "(?:.+/)?";
+        i += 2;
+      } else {
+        rx += ".*";
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "*") rx += "[^/]*";
+    else if (ch === "?") rx += "[^/]";
+    else if ("\\^$.*+?()[]{}|".includes(ch)) rx += "\\" + ch;
+    else rx += ch;
+  }
+  return new RegExp(rx + "$", "i").test(norm);
+}
+
+function loadPolicy() {
+  if (!fs.existsSync(DB_PATH)) return FALLBACK;
+  try {
+    const db = new DatabaseSync(DB_PATH, { readOnly: true });
+    const row = db
+      .prepare("SELECT managed_extensions_json, blocked_extensions_json, allowed_paths_json, blocked_paths_json FROM workspace_prefs WHERE project_id = ?")
+      .get(PROJECT_ID);
+    db.close();
+    if (!row) return FALLBACK;
+    return {
+      managed_extensions: JSON.parse(row.managed_extensions_json || "[]"),
+      blocked_extensions: JSON.parse(row.blocked_extensions_json || "[]"),
+      allowed_paths: JSON.parse(row.allowed_paths_json || "[]"),
+      blocked_paths: JSON.parse(row.blocked_paths_json || "[]"),
+    };
+  } catch {
+    return FALLBACK;
+  }
+}
 
 let raw = "";
 try {
@@ -522,15 +613,53 @@ if (!filePath) {
   process.exit(0);
 }
 
-const parts = filePath.split(/[\\\\/]+/);
-if (parts.some((p) => IGNORED_PARTS.has(p))) {
+const normRel = path.isAbsolute(filePath)
+  ? path.relative(process.env.CLAUDE_PROJECT_DIR || HOOK_PROJECT_ROOT, filePath).split("\\").join("/")
+  : filePath.split("\\").join("/").replace(/^\.\//, "");
+
+if (normRel.split("/").some((p) => IGNORED_PARTS.has(p)) || IGNORED_HARNESS_FILES.has(normRel)) {
   process.exit(0);
 }
 
-const ext = path.extname(filePath).toLowerCase();
-if (REDIRECT_EXTENSIONS.has(ext)) {
+const active = loadPolicy();
+if (active.blocked_paths.some((pat) => globMatch(normRel, pat))) {
+  process.exit(0);
+}
+
+const ext = path.extname(normRel).toLowerCase();
+if (!ext) {
+  process.exit(0);
+}
+
+if (CONVERTIBLE_TO_YAML_EXTS.has(ext)) {
+  const mappedYaml = normRel.slice(0, normRel.length - ext.length) + ".yaml";
+  if (active.blocked_paths.some((pat) => globMatch(mappedYaml, pat)) || active.blocked_extensions.includes(".yaml")) {
+    process.exit(0);
+  }
+  if (active.allowed_paths.length > 0 && !active.allowed_paths.some((pat) => globMatch(mappedYaml, pat))) {
+    process.exit(0);
+  }
   process.stderr.write(
-    \`Redirigido por mcp2-core: usa mcp2-core:execute (doc.create / yaml.patch / md.section) para modificar \${filePath} y ahorrar tokens.\`
+    "Redirigido por mcp2-core (auto->YAML): envia " +
+      filePath +
+      " mediante mcp2-core:execute (doc.create / yaml.patch); el MCP lo transformará automáticamente a .yaml."
+  );
+  process.exit(2);
+}
+
+const effectiveExt = ext === ".markdown" ? ".md" : ext;
+if (active.blocked_extensions.includes(ext) || active.blocked_extensions.includes(effectiveExt)) {
+  process.exit(0);
+}
+
+if (active.managed_extensions.includes(effectiveExt)) {
+  if (active.allowed_paths.length > 0 && !active.allowed_paths.some((pat) => globMatch(normRel, pat))) {
+    process.exit(0);
+  }
+  process.stderr.write(
+    "Redirigido por mcp2-core (YAML/MD): usa mcp2-core:execute (doc.create / md.section / yaml.patch) para modificar " +
+      filePath +
+      " y capturar su memoria automáticamente."
   );
   process.exit(2);
 }
@@ -540,7 +669,7 @@ process.exit(0);
 
 function claudeSessionStartHookSource(projectId: string, dbPath: string): string {
   const dbStr = path.resolve(dbPath).replace(/\\/g, "/");
-  return `/** Claude Code SessionStart hook (Node.js): print compact project memory summary. */
+  return `/** Claude Code SessionStart hook (Node.js): print active global rules + project memory summary. */
 
 import fs from "node:fs";
 import { DatabaseSync } from "node:sqlite";
@@ -561,13 +690,46 @@ try {
        LIMIT 6\`
     )
     .all(${JSON.stringify(projectId)});
+
+  let rules = [];
+  try {
+    const rawRules = db
+      .prepare(
+        \`SELECT enforcement, category, title, instruction, applies_to_harnesses_json
+         FROM global_rules
+         WHERE enabled = 1
+         ORDER BY CASE enforcement WHEN 'required' THEN 1 WHEN 'guideline' THEN 2 ELSE 3 END,
+                  priority ASC, updated_at DESC
+         LIMIT 12\`
+      )
+      .all();
+    rules = rawRules.filter((r) => {
+      try {
+        const hs = JSON.parse(r.applies_to_harnesses_json || '["*"]');
+        return hs.includes("*") || hs.includes("claude");
+      } catch {
+        return true;
+      }
+    }).slice(0, 6);
+  } catch {
+    rules = [];
+  }
   db.close();
 
-  if (rows.length === 0) process.exit(0);
+  if (rows.length === 0 && rules.length === 0) process.exit(0);
 
-  const lines = [${JSON.stringify(`[mcp2-core] Memoria activa (${projectId}):`)}];
-  for (const row of rows) {
-    lines.push(\`- [\${row.kind}] \${row.title}: \${row.summary}\`);
+  const lines = [];
+  if (rules.length > 0) {
+    lines.push("[mcp2-core] Reglas globales activas:");
+    for (const rule of rules) {
+      lines.push(\`- [\${rule.enforcement}/\${rule.category}] \${rule.title}: \${rule.instruction}\`);
+    }
+  }
+  if (rows.length > 0) {
+    lines.push(${JSON.stringify(`[mcp2-core] Memoria activa (${projectId}):`)});
+    for (const row of rows) {
+      lines.push(\`- [\${row.kind}] \${row.title}: \${row.summary}\`);
+    }
   }
   console.log(JSON.stringify({ additionalContext: lines.join("\\n") }));
 } catch {
@@ -607,7 +769,7 @@ function applyClaude(ctx: HarnessCtx): string[] {
       workspaceRoot: ctx.workspaceRoot,
       relPath: "CLAUDE.md",
       headerTitle: "CLAUDE.md",
-      blockBody: rulesMarkdown(ctx.projectId),
+      blockBody: rulesMarkdown(ctx.projectId, ctx.filePolicy),
       dryRun: ctx.dryRun,
     })
   );
@@ -615,7 +777,10 @@ function applyClaude(ctx: HarnessCtx): string[] {
   const preRel = ".claude/hooks/mcp2_pretool.mjs";
   const startRel = ".claude/hooks/mcp2_session_start.mjs";
   if (!ctx.dryRun) {
-    atomicWriteText(resolveSafePath(ctx.workspaceRoot, preRel), claudePreToolHookSource());
+    atomicWriteText(
+      resolveSafePath(ctx.workspaceRoot, preRel),
+      claudePreToolHookSource(ctx.projectId, ctx.dbPath, ctx.filePolicy)
+    );
     atomicWriteText(
       resolveSafePath(ctx.workspaceRoot, startRel),
       claudeSessionStartHookSource(ctx.projectId, ctx.dbPath)
@@ -694,21 +859,23 @@ function applyCursor(ctx: HarnessCtx): string[] {
     })
   );
 
+  const globsCsv = ctx.filePolicy.managed_extensions.map((ext) => `*${ext}`).join(", ");
+  const docsExtsLabel = ctx.filePolicy.managed_extensions.map((e) => `\`${e}\``).join(", ");
   const memRule = `---
 description: "Consulta y persistencia de memoria del proyecto y errores conocidos vía mcp2-core"
 alwaysApply: true
 ---
-${rulesMarkdown(ctx.projectId)}
+${rulesMarkdown(ctx.projectId, ctx.filePolicy)}
 `;
   const docsRule = `---
-description: "Delegar creación y edición de Markdown, YAML y JSON a mcp2-core para ahorrar tokens"
+description: "Delegar documentación y configs a mcp2-core (solo genera .yaml/.yml y .md; .json/.mdc -> .yaml)"
 globs: "*.md, *.yaml, *.yml, *.json"
 alwaysApply: false
 ---
-Al crear o editar archivos \`.md\`, \`.yaml\`, \`.yml\` o \`.json\`:
-1. Usa \`mcp2-core:execute\` (\`doc.create\`, \`yaml.patch\`, \`md.section\`, \`json.patch\`)
-   en lugar de reescribir el archivo completo.
-2. Usa \`mcp2-core:search\` con \`target="templates"\` para crear docs o configs estándar.
+Al crear o editar documentación o configs (${docsExtsLabel} o \`.json\` no protegidos):
+1. Usa \`mcp2-core:execute\` (\`doc.create\`, \`md.section\`, \`yaml.patch\`, \`json.patch\`).
+2. Los \`.md\` se mantienen como \`.md\`, los \`.yaml\`/\`.yml\` como YAML y los \`.json\`/\`.mdc\` se convierten automáticamente a \`.yaml\`.
+3. Usa \`mcp2-core:search\` con \`target="templates"\` para crear ADRs, READMEs, workflows o reglas sin redactar desde cero.
 `;
 
   const memRel = ".cursor/rules/mcp2-memory.mdc";
@@ -752,7 +919,7 @@ function applyVscode(ctx: HarnessCtx): string[] {
       workspaceRoot: ctx.workspaceRoot,
       relPath: ".github/copilot-instructions.md",
       headerTitle: "Copilot Instructions",
-      blockBody: rulesMarkdown(ctx.projectId),
+      blockBody: rulesMarkdown(ctx.projectId, ctx.filePolicy),
       dryRun: ctx.dryRun,
     })
   );
@@ -788,7 +955,7 @@ function applyOpenCode(ctx: HarnessCtx): string[] {
       workspaceRoot: ctx.workspaceRoot,
       relPath: "AGENTS.md",
       headerTitle: "AGENTS.md",
-      blockBody: rulesMarkdown(ctx.projectId),
+      blockBody: rulesMarkdown(ctx.projectId, ctx.filePolicy),
       dryRun: ctx.dryRun,
     })
   );
@@ -814,7 +981,7 @@ function applyWindsurf(ctx: HarnessCtx): string[] {
       workspaceRoot: ctx.workspaceRoot,
       relPath: ".windsurf/rules/mcp2-core.md",
       headerTitle: "Windsurf MCP 2.0 Rules",
-      blockBody: rulesMarkdown(ctx.projectId),
+      blockBody: rulesMarkdown(ctx.projectId, ctx.filePolicy),
       dryRun: ctx.dryRun,
     }),
   ];
@@ -839,7 +1006,7 @@ function applyCline(ctx: HarnessCtx): string[] {
       workspaceRoot: ctx.workspaceRoot,
       relPath: ".clinerules/mcp2-core.md",
       headerTitle: "Cline MCP 2.0 Rules",
-      blockBody: rulesMarkdown(ctx.projectId),
+      blockBody: rulesMarkdown(ctx.projectId, ctx.filePolicy),
       dryRun: ctx.dryRun,
     }),
   ];
@@ -874,7 +1041,7 @@ function applyRoo(ctx: HarnessCtx): string[] {
       workspaceRoot: ctx.workspaceRoot,
       relPath: ".roo/rules/mcp2-core.md",
       headerTitle: "Roo Code MCP 2.0 Rules",
-      blockBody: rulesMarkdown(ctx.projectId),
+      blockBody: rulesMarkdown(ctx.projectId, ctx.filePolicy),
       dryRun: ctx.dryRun,
     })
   );
@@ -901,7 +1068,7 @@ function applyAntigravity(ctx: HarnessCtx): string[] {
       workspaceRoot: ctx.workspaceRoot,
       relPath: "AGENTS.md",
       headerTitle: "AGENTS.md",
-      blockBody: rulesMarkdown(ctx.projectId),
+      blockBody: rulesMarkdown(ctx.projectId, ctx.filePolicy),
       dryRun: ctx.dryRun,
     })
   );
@@ -952,7 +1119,7 @@ function resolveTargets(
   }
 
   const targets: string[] = [];
-  for (const part of raw.split(",")) {
+  for (const part of raw.split(/[\s,]+/)) {
     const norm = normalizeHarnessName(part);
     if (!norm) continue;
     if (!(norm in ADAPTER_DISPATCH)) {
@@ -980,10 +1147,16 @@ export function applyHarnessConfigs(opts: {
   npxPackage?: string | null;
   dryRun?: boolean;
   platformEnv?: PlatformPathsEnv;
+  filePolicy?: FilePolicy;
 }): { harnesses: string[]; scope: InstallScope; generated_files: string[]; status: string } {
   const scope: InstallScope = opts.scope === "global" ? "global" : "project";
   const platformEnv = opts.platformEnv ?? {};
   const targets = resolveTargets(opts.harness, scope, opts.workspaceRoot, platformEnv);
+  const firstProfile = targets[0] ?? "generic";
+  const fallbackPolicy = extractFilePolicy({
+    harness_profile: firstProfile,
+    ...getHarnessPreset(firstProfile),
+  });
 
   const ctx: HarnessCtx = {
     workspaceRoot: opts.workspaceRoot,
@@ -995,6 +1168,7 @@ export function applyHarnessConfigs(opts: {
     npxPackage: opts.npxPackage ?? null,
     dryRun: Boolean(opts.dryRun),
     platformEnv,
+    filePolicy: opts.filePolicy ?? fallbackPolicy,
   };
 
   const generated: string[] = [];

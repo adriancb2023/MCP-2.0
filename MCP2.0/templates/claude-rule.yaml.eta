@@ -1,0 +1,6 @@
+<%= it.yamlDoc({
+  kind: "claude_rule",
+  title: it.title,
+  ...(Array.isArray(it.paths) && it.paths.length ? { paths: it.paths } : {}),
+  rules: it.rules ?? [],
+}) %>

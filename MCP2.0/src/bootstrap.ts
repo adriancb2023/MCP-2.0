@@ -7,6 +7,7 @@ import { parseArgs } from "node:util";
 import YAML from "yaml";
 
 import { deriveProjectId, isDirectCliRun, isLikelySystemOrHomeDir, loadSettings } from "./config.js";
+import { extractFilePolicy, getHarnessPreset } from "./file_policy.js";
 import {
   applyHarnessConfigs,
   buildClientConfigSnippets,
@@ -144,13 +145,24 @@ export function scanWorkspaceStack(workspaceRoot: string): WorkspaceScan {
     harnessProfile = "apex-harness";
   } else if (fs.existsSync(path.join(root, ".claude")) || fs.existsSync(path.join(root, "CLAUDE.md"))) {
     harnessProfile = "claude";
-  } else if (fs.existsSync(path.join(root, ".cursor"))) {
+  } else if (fs.existsSync(path.join(root, ".cursor")) || fs.existsSync(path.join(root, ".cursorrules"))) {
     harnessProfile = "cursor";
+  } else if (
+    fs.existsSync(path.join(root, ".vscode")) ||
+    fs.existsSync(path.join(root, ".github", "copilot-instructions.md"))
+  ) {
+    harnessProfile = "vscode";
   } else if (
     fs.existsSync(path.join(root, "opencode.json")) ||
     fs.existsSync(path.join(root, "opencode.jsonc"))
   ) {
     harnessProfile = "opencode";
+  } else if (fs.existsSync(path.join(root, ".windsurf")) || fs.existsSync(path.join(root, ".windsurfrules"))) {
+    harnessProfile = "windsurf";
+  } else if (fs.existsSync(path.join(root, ".roo"))) {
+    harnessProfile = "roo";
+  } else if (fs.existsSync(path.join(root, ".clinerules"))) {
+    harnessProfile = "cline";
   }
 
   const suggestedDocsDir = fs.existsSync(path.join(root, "aidlc-docs")) ? "aidlc-docs" : "docs";
@@ -179,20 +191,24 @@ export function buildOnboardingPrompt(prefs: Record<string, unknown>): Record<st
   const projectId = String(prefs.project_id);
   const docsDir = String(prefs.docs_dir ?? "docs");
   const harnessProfile = String(prefs.harness_profile ?? "generic");
+  const preset = getHarnessPreset(harnessProfile);
   return {
     needs_setup: true,
     project_id: projectId,
     detected_harness: harnessProfile,
     detected_workspace: prefs.workspace_root,
     suggested_docs_dir: docsDir,
-    suggested_extensions: prefs.managed_extensions,
+    suggested_extensions: prefs.managed_extensions ?? preset.managed_extensions,
+    suggested_blocked_paths: prefs.blocked_paths ?? preset.blocked_paths,
+    suggested_templates: preset.recommended_templates,
+    format_notes: preset.format_notes,
     message_for_model:
-      `Primera interacción en el proyecto '${projectId}' (harness detectado: ${harnessProfile}). ` +
-      "Antes de crear documentos, pregunta brevemente al usuario: " +
-      `(1) dónde guardar los documentos (sugerido: '${docsDir}' o raíz '.'), ` +
-      "(2) qué tipos/extensiones de archivo delegar al MCP (sugerido: .md, .yaml, .yml, .json), y " +
+      `Primera interacción en el proyecto '${projectId}' (harness detectado: ${harnessProfile} — ${preset.format_notes}). ` +
+      "Antes de crear documentos (salida en `.yaml`/`.yml` y `.md`; `.json`/`.mdc` se convierten a `.yaml`), pregunta brevemente al usuario: " +
+      `(1) dónde guardar los docs/configs (sugerido: '${docsDir}' o raíz '.'), ` +
+      `(2) qué extensiones delegar al MCP (${(prefs.managed_extensions as string[] | undefined)?.join(", ") ?? ".yaml, .yml, .md"} y si restringir rutas con \`allowed_paths\` / \`blocked_paths\`), y ` +
       "(3) si desea activar la auto-captura de memoria al crear/editar archivos (sí/no). " +
-      "Luego guarda sus preferencias con execute(ops=[{\"op\":\"workspace.configure\",...}]).",
+      'Luego guarda sus preferencias con execute(ops=[{"op":"workspace.configure", ...}]).',
   };
 }
 
@@ -230,6 +246,7 @@ export function ensureProjectBootstrapped(
   }
 
   const scan = scanWorkspaceStack(root);
+  const preset = getHarnessPreset(scan.harness_profile);
 
   if (existing && resolvedId) {
     const existingPrefs =
@@ -239,6 +256,11 @@ export function ensureProjectBootstrapped(
         workspaceRoot: root,
         harnessProfile: scan.harness_profile,
         docsDir: scan.suggested_docs_dir,
+        managedExtensions: preset.managed_extensions,
+        blockedExtensions: preset.blocked_extensions,
+        allowedPaths: preset.allowed_paths,
+        blockedPaths: preset.blocked_paths,
+        preferredFormat: preset.preferred_format,
         configured: false,
       });
     return {
@@ -286,6 +308,11 @@ export function ensureProjectBootstrapped(
     workspaceRoot: root,
     harnessProfile: scan.harness_profile,
     docsDir: scan.suggested_docs_dir,
+    managedExtensions: preset.managed_extensions,
+    blockedExtensions: preset.blocked_extensions,
+    allowedPaths: preset.allowed_paths,
+    blockedPaths: preset.blocked_paths,
+    preferredFormat: preset.preferred_format,
     configured: false,
   });
 
@@ -321,10 +348,29 @@ export function bootstrapWorkspace(opts: {
   let seededEntries: string[] = [];
   let finalId = resolvedId;
 
+  let filePolicy = extractFilePolicy({
+    harness_profile: "generic",
+    ...getHarnessPreset("generic"),
+  });
+
   if (!opts.dryRun && !skipWorkspaceSeed) {
     const seeded = ensureProjectBootstrapped(opts.db, opts.memory, opts.workspaceRoot, resolvedId);
     finalId = seeded.projectId;
     seededEntries = seeded.seededEntries;
+    filePolicy = extractFilePolicy(seeded.prefs);
+  } else if (!skipWorkspaceSeed) {
+    const existingPrefs = opts.db.getWorkspacePrefs(finalId);
+    if (existingPrefs) {
+      filePolicy = extractFilePolicy(existingPrefs);
+    } else if ("harness_profile" in scan) {
+      const scanProfile = (scan as { harness_profile: string; suggested_docs_dir: string }).harness_profile;
+      const preset = getHarnessPreset(scanProfile);
+      filePolicy = extractFilePolicy({
+        harness_profile: scanProfile,
+        docs_dir: (scan as { suggested_docs_dir: string }).suggested_docs_dir,
+        ...preset,
+      });
+    }
   }
 
   const harnessRes = applyHarnessConfigs({
@@ -338,6 +384,7 @@ export function bootstrapWorkspace(opts: {
     npxPackage: opts.npxPackage ?? null,
     dryRun: opts.dryRun ?? false,
     platformEnv: opts.platformEnv,
+    filePolicy,
   });
 
   return {
@@ -418,7 +465,18 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
           roDb.conn.prepare("SELECT COUNT(*) AS c FROM memory_entries WHERE status='active'").get() as { c: number }
         ).c;
         const knowledge = (roDb.conn.prepare("SELECT COUNT(*) AS c FROM code_knowledge").get() as { c: number }).c;
-        dbStats = { ok: true, projects, active_memories: memories, code_knowledge: knowledge };
+        const globalRules = (
+          roDb.conn.prepare("SELECT COUNT(*) AS c FROM global_rules WHERE enabled=1").get() as { c: number }
+        ).c;
+        const links = (roDb.conn.prepare("SELECT COUNT(*) AS c FROM knowledge_links").get() as { c: number }).c;
+        dbStats = {
+          ok: true,
+          projects,
+          active_memories: memories,
+          code_knowledge: knowledge,
+          global_rules: globalRules,
+          knowledge_links: links,
+        };
       } finally {
         roDb.close();
       }

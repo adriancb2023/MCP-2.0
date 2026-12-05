@@ -5,7 +5,16 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export const SCHEMA_VERSION = 1;
+import {
+  DEFAULT_BLOCKED_PATHS,
+  getHarnessPreset,
+  isManagedOutputExtension,
+  MANAGED_OUTPUT_EXTENSIONS,
+  normalizeExtList,
+  normalizePathPatternList,
+} from "../file_policy.js";
+
+export const SCHEMA_VERSION = 5;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -82,7 +91,11 @@ CREATE TABLE IF NOT EXISTS workspace_prefs (
     workspace_root TEXT NOT NULL,
     harness_profile TEXT NOT NULL DEFAULT 'generic',
     docs_dir TEXT NOT NULL DEFAULT 'docs',
-    managed_extensions_json TEXT NOT NULL DEFAULT '[".md",".yaml",".yml",".json"]',
+    managed_extensions_json TEXT NOT NULL DEFAULT '[".yaml",".yml",".md"]',
+    blocked_extensions_json TEXT NOT NULL DEFAULT '[]',
+    allowed_paths_json TEXT NOT NULL DEFAULT '[]',
+    blocked_paths_json TEXT NOT NULL DEFAULT '["package.json","package-lock.json","tsconfig.json",".env",".env.*"]',
+    preferred_format TEXT DEFAULT 'yaml+md',
     auto_capture INTEGER NOT NULL DEFAULT 1,
     configured INTEGER NOT NULL DEFAULT 0,
     configured_at TEXT,
@@ -179,6 +192,52 @@ END;
 CREATE TRIGGER IF NOT EXISTS trg_ck_ad AFTER DELETE ON code_knowledge BEGIN
     DELETE FROM code_knowledge_fts WHERE entry_id = OLD.id;
 END;
+
+CREATE TABLE IF NOT EXISTS global_rules (
+    id TEXT PRIMARY KEY,
+    rule_key TEXT UNIQUE,
+    category TEXT NOT NULL DEFAULT 'general'
+        CHECK (category IN ('general', 'coding', 'docs', 'workflow', 'security', 'harness')),
+    title TEXT NOT NULL,
+    instruction TEXT NOT NULL,
+    applies_to_harnesses_json TEXT NOT NULL DEFAULT '["*"]',
+    applies_to_extensions_json TEXT NOT NULL DEFAULT '["*"]',
+    enforcement TEXT NOT NULL DEFAULT 'guideline'
+        CHECK (enforcement IN ('required', 'guideline', 'prefer')),
+    priority INTEGER NOT NULL DEFAULT 100,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    dedup_hash TEXT UNIQUE,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_global_rules_filter
+    ON global_rules(enabled, category, priority);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS global_rules_fts USING fts5(
+    entry_id UNINDEXED,
+    rule_key,
+    title,
+    instruction,
+    tags,
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_gr_ai AFTER INSERT ON global_rules BEGIN
+    INSERT INTO global_rules_fts (entry_id, rule_key, title, instruction, tags)
+    VALUES (NEW.id, COALESCE(NEW.rule_key, ''), NEW.title, NEW.instruction, NEW.tags_json);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_gr_au AFTER UPDATE ON global_rules BEGIN
+    DELETE FROM global_rules_fts WHERE entry_id = OLD.id;
+    INSERT INTO global_rules_fts (entry_id, rule_key, title, instruction, tags)
+    VALUES (NEW.id, COALESCE(NEW.rule_key, ''), NEW.title, NEW.instruction, NEW.tags_json);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_gr_ad AFTER DELETE ON global_rules BEGIN
+    DELETE FROM global_rules_fts WHERE entry_id = OLD.id;
+END;
 `;
 
 export function utcNow(): string {
@@ -245,14 +304,80 @@ export class Database {
 
   private initSchema(): void {
     this.conn.exec(SCHEMA_SQL);
+    this.migrateWorkspacePrefsColumns();
     const row = this.conn.prepare("SELECT MAX(version) AS v FROM schema_meta").get() as
       | { v: number | null }
       | undefined;
     const current = row?.v ?? 0;
+    if (current < 5) {
+      this.migrateWorkspacePrefsToYamlAndMd(current);
+    }
     if (current < SCHEMA_VERSION) {
       this.conn
         .prepare("INSERT OR REPLACE INTO schema_meta (version, applied_at) VALUES (?, ?)")
         .run(SCHEMA_VERSION, utcNow());
+    }
+  }
+
+  private migrateWorkspacePrefsToYamlAndMd(fromVersion: number): void {
+    const rows = this.conn
+      .prepare("SELECT project_id, managed_extensions_json, blocked_extensions_json, preferred_format FROM workspace_prefs")
+      .all() as Array<{
+      project_id: string;
+      managed_extensions_json: string;
+      blocked_extensions_json: string;
+      preferred_format: string | null;
+    }>;
+
+    const update = this.conn.prepare(
+      `UPDATE workspace_prefs
+       SET managed_extensions_json = ?,
+           blocked_extensions_json = ?,
+           preferred_format = ?
+       WHERE project_id = ?`
+    );
+
+    for (const r of rows) {
+      const currentManaged = normalizeExtList(loadJsonList(r.managed_extensions_json)).filter(
+        isManagedOutputExtension
+      );
+      const currentBlocked = normalizeExtList(loadJsonList(r.blocked_extensions_json));
+      const wasDefaultYamlOnly =
+        currentManaged.length === 2 &&
+        currentManaged.includes(".yaml") &&
+        currentManaged.includes(".yml") &&
+        !currentBlocked.includes(".md");
+
+      const nextManaged =
+        currentManaged.length === 0 || (fromVersion >= 4 && wasDefaultYamlOnly)
+          ? [...MANAGED_OUTPUT_EXTENSIONS]
+          : currentManaged;
+      const nextBlocked = currentBlocked.filter((e) => e !== ".json" && e !== ".mdc" && e !== ".markdown");
+      const nextPref =
+        !r.preferred_format || r.preferred_format === "yaml" ? "yaml+md" : r.preferred_format;
+      update.run(dumpJson(nextManaged), dumpJson(nextBlocked), nextPref, r.project_id);
+    }
+  }
+
+  private migrateWorkspacePrefsColumns(): void {
+    const cols = new Set(
+      (this.conn.prepare("PRAGMA table_info(workspace_prefs)").all() as Array<{ name: string }>).map(
+        (c) => c.name
+      )
+    );
+    const additions: Array<[string, string]> = [
+      ["blocked_extensions_json", "TEXT NOT NULL DEFAULT '[]'"],
+      ["allowed_paths_json", "TEXT NOT NULL DEFAULT '[]'"],
+      [
+        "blocked_paths_json",
+        `TEXT NOT NULL DEFAULT '${JSON.stringify(DEFAULT_BLOCKED_PATHS).replace(/'/g, "''")}'`,
+      ],
+      ["preferred_format", "TEXT"],
+    ];
+    for (const [col, def] of additions) {
+      if (!cols.has(col)) {
+        this.conn.exec(`ALTER TABLE workspace_prefs ADD COLUMN ${col} ${def};`);
+      }
     }
   }
 
@@ -322,12 +447,18 @@ export class Database {
       .prepare("SELECT * FROM workspace_prefs WHERE project_id = ?")
       .get(projectId) as DbRow | undefined;
     if (!row) return null;
+    const profile = String(row.harness_profile ?? "generic");
+    const preset = getHarnessPreset(profile);
     return {
       project_id: row.project_id,
       workspace_root: row.workspace_root,
-      harness_profile: row.harness_profile,
+      harness_profile: profile,
       docs_dir: row.docs_dir,
       managed_extensions: loadJsonList(row.managed_extensions_json as string | null),
+      blocked_extensions: loadJsonList(row.blocked_extensions_json as string | null),
+      allowed_paths: loadJsonList(row.allowed_paths_json as string | null),
+      blocked_paths: loadJsonList(row.blocked_paths_json as string | null),
+      preferred_format: (row.preferred_format as string | null | undefined) ?? preset.preferred_format,
       auto_capture: Boolean(row.auto_capture),
       configured: Boolean(row.configured),
       configured_at: row.configured_at ?? null,
@@ -341,6 +472,10 @@ export class Database {
     harnessProfile?: string;
     docsDir?: string;
     managedExtensions?: string[];
+    blockedExtensions?: string[];
+    allowedPaths?: string[];
+    blockedPaths?: string[];
+    preferredFormat?: string | null;
     autoCapture?: boolean;
     configured?: boolean;
   }): Record<string, unknown> {
@@ -348,15 +483,24 @@ export class Database {
     const existing = this.getWorkspacePrefs(opts.projectId);
     const harnessProfile =
       opts.harnessProfile ?? (existing?.harness_profile as string | undefined) ?? "generic";
+    const preset = getHarnessPreset(harnessProfile);
     const docsDir = opts.docsDir ?? (existing?.docs_dir as string | undefined) ?? "docs";
-    const managedExts =
-      opts.managedExtensions ??
-      (existing?.managed_extensions as string[] | undefined) ?? [
-        ".md",
-        ".yaml",
-        ".yml",
-        ".json",
-      ];
+    const managedExts = opts.managedExtensions
+      ? normalizeExtList(opts.managedExtensions)
+      : ((existing?.managed_extensions as string[] | undefined) ?? [...preset.managed_extensions]);
+    const blockedExts = opts.blockedExtensions
+      ? normalizeExtList(opts.blockedExtensions)
+      : ((existing?.blocked_extensions as string[] | undefined) ?? [...preset.blocked_extensions]);
+    const allowedPaths = opts.allowedPaths
+      ? normalizePathPatternList(opts.allowedPaths)
+      : ((existing?.allowed_paths as string[] | undefined) ?? [...preset.allowed_paths]);
+    const blockedPaths = opts.blockedPaths
+      ? normalizePathPatternList(opts.blockedPaths)
+      : ((existing?.blocked_paths as string[] | undefined) ?? [...preset.blocked_paths]);
+    const preferredFormat =
+      opts.preferredFormat !== undefined
+        ? opts.preferredFormat
+        : ((existing?.preferred_format as string | null | undefined) ?? preset.preferred_format);
     const autoCapture =
       opts.autoCapture ?? (existing?.auto_capture as boolean | undefined) ?? true;
     const configured =
@@ -369,13 +513,18 @@ export class Database {
       .prepare(
         `INSERT INTO workspace_prefs (
            project_id, workspace_root, harness_profile, docs_dir,
-           managed_extensions_json, auto_capture, configured, configured_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           managed_extensions_json, blocked_extensions_json, allowed_paths_json,
+           blocked_paths_json, preferred_format, auto_capture, configured, configured_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(project_id) DO UPDATE SET
            workspace_root = excluded.workspace_root,
            harness_profile = excluded.harness_profile,
            docs_dir = excluded.docs_dir,
            managed_extensions_json = excluded.managed_extensions_json,
+           blocked_extensions_json = excluded.blocked_extensions_json,
+           allowed_paths_json = excluded.allowed_paths_json,
+           blocked_paths_json = excluded.blocked_paths_json,
+           preferred_format = excluded.preferred_format,
            auto_capture = excluded.auto_capture,
            configured = excluded.configured,
            configured_at = COALESCE(workspace_prefs.configured_at, excluded.configured_at),
@@ -387,6 +536,10 @@ export class Database {
         harnessProfile,
         docsDir,
         dumpJson(managedExts),
+        dumpJson(blockedExts),
+        dumpJson(allowedPaths),
+        dumpJson(blockedPaths),
+        preferredFormat,
         autoCapture ? 1 : 0,
         configured ? 1 : 0,
         configuredAt,

@@ -1,0 +1,6 @@
+<%= it.yamlDoc({
+  kind: "copilot_instructions",
+  title: it.title,
+  ...(it.apply_to ? { apply_to: it.apply_to } : {}),
+  rules: it.rules ?? [],
+}) %>

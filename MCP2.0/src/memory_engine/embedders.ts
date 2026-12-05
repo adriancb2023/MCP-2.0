@@ -429,7 +429,7 @@ export function queryVectorsLazily(
       "--limit",
       String(opts.limit),
     ],
-    { encoding: "utf8", timeout: 60_000 }
+    { encoding: "utf8", timeout: 60_000, windowsHide: true }
   );
   if (proc.status !== 0 || !proc.stdout.trim()) return [];
   const payload = JSON.parse(proc.stdout) as {

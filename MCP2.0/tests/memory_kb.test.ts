@@ -8,8 +8,10 @@ import { afterEach, test } from "node:test";
 
 import { CodeKnowledgeBase } from "../src/memory_engine/code_kb.js";
 import { Database } from "../src/memory_engine/db.js";
+import { GlobalRulesStore } from "../src/memory_engine/global_rules.js";
 import { HybridSearchEngine } from "../src/memory_engine/hybrid_search.js";
 import { MemoryStore } from "../src/memory_engine/memory_store.js";
+import { describeKnowledgeSchema } from "../src/memory_engine/schema_info.js";
 
 const tempDirs: string[] = [];
 
@@ -147,6 +149,121 @@ test("code knowledge base works cross-project and handles stacktraces safely", (
       solution: "Usar 127.0.0.1 en Node 24.",
     });
     assert.equal(aliasKb.kind, "error_fix");
+  } finally {
+    db.close();
+  }
+});
+
+test("global_rules are project-independent, linkable in knowledge_links, and resolved in search/get", () => {
+  const dir = makeTempDir("mcp2-rules-links-");
+  const db = new Database(path.join(dir, "knowledge.db"));
+  try {
+    const mem = new MemoryStore(db);
+    const kb = new CodeKnowledgeBase(db);
+    const rules = new GlobalRulesStore(db);
+    const search = new HybridSearchEngine(db);
+
+    const r1 = rules.upsert({
+      ruleKey: "reply-spanish",
+      category: "general",
+      title: "Responder en español",
+      instruction: "Responder al usuario en español manteniendo identificadores de código en inglés.",
+      enforcement: "required",
+      priority: 10,
+      appliesToHarnesses: ["*"],
+      tags: ["language", "ux"],
+    });
+    assert.equal(r1.action, "created");
+
+    const r2 = rules.upsert({
+      ruleKey: "cursor-mdc-only",
+      category: "harness",
+      title: "Reglas de Cursor en .mdc",
+      instruction: "Usar formato .mdc en .cursor/rules/ para reglas de Cursor.",
+      enforcement: "guideline",
+      priority: 20,
+      appliesToHarnesses: ["cursor"],
+      appliesToExtensions: [".mdc"],
+    });
+
+    // Update by rule_key without duplicating
+    const r1Upd = rules.upsert({
+      ruleKey: "reply-spanish",
+      category: "general",
+      title: "Responder siempre en español",
+      instruction: "Responder siempre en español claro y conciso.",
+      enforcement: "required",
+      priority: 5,
+      tags: ["spanish"],
+    });
+    assert.equal(r1Upd.id, r1.id);
+    assert.equal(r1Upd.action, "updated");
+
+    // Harness filtering returns wildcard + matching harness only
+    const claudeRules = rules.list({ harness: "claude" });
+    assert.equal(claudeRules.length, 1);
+    assert.equal(claudeRules[0]?.rule_key, "reply-spanish");
+
+    const cursorRules = rules.list({ harness: "cursor" });
+    assert.equal(cursorRules.length, 2);
+
+    // Create memory + code_knowledge entries and link across all three tables
+    const dec = mem.upsert({
+      projectId: "proj-x",
+      kind: "structural_decision",
+      title: "Validar payloads MCP con Zod",
+      summary: "Todas las entradas externas se validan antes de ejecutar.",
+    });
+    const fix = kb.record({
+      originProjectId: "proj-x",
+      kind: "error_fix",
+      language: "typescript",
+      title: "Evitar propertyNames en tool schemas",
+      solution: "Usar z.looseObject({ op: z.string() }) en vez de z.record.",
+    });
+
+    const link1 = mem.link(dec.id, r1.id, "enforced_by");
+    assert.equal(link1.relation, "enforced_by");
+    const link2 = mem.link(dec.id, fix.id, "solved_by");
+    assert.equal(link2.relation, "solved_by");
+
+    // Reject unknown endpoint IDs cleanly
+    assert.throws(() => mem.link(dec.id, "mem_does_not_exist", "relates_to"), /not found/);
+
+    // Compact search reports link_count, while includeLinks or full exposes resolved edges
+    const compactHits = search.search({
+      target: "memory",
+      projectId: "proj-x",
+      query: "Zod",
+    });
+    assert.equal(compactHits.hits[0]?.link_count, 2);
+    assert.equal("links" in (compactHits.hits[0] ?? {}), false);
+
+    const linkedHits = search.search({
+      target: "memory",
+      projectId: "proj-x",
+      query: "Zod",
+      includeLinks: true,
+    });
+    const edges = linkedHits.hits[0]?.links as Array<{ relation: string; target_id: string }>;
+    assert.equal(edges.length, 2);
+    assert.ok(edges.some((e) => e.relation === "enforced_by" && e.target_id === r1.id));
+
+    // Toggle & delete work independently of projects
+    rules.toggle("cursor-mdc-only", false);
+    assert.equal(rules.list({ harness: "cursor", enabledOnly: true }).length, 1);
+
+    rules.remove(r2.id);
+    assert.equal(rules.get(r2.id), null);
+
+    // Schema description exposes all tables, links, and counts
+    const schema = describeKnowledgeSchema(db) as {
+      tables: Array<{ name: string }>;
+      row_counts: Record<string, number>;
+    };
+    assert.ok(schema.tables.some((t) => t.name === "global_rules"));
+    assert.equal(schema.row_counts.global_rules, 1);
+    assert.equal(schema.row_counts.knowledge_links, 2);
   } finally {
     db.close();
   }

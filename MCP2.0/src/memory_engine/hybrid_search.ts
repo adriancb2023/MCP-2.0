@@ -4,6 +4,7 @@ import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 
 import { formatKbRow } from "./code_kb.js";
 import { Database, type DbRow, loadJsonList } from "./db.js";
+import { getLinksForIds } from "./links.js";
 import { formatMemoryRow } from "./memory_store.js";
 
 const TOKEN_RE = /[0-9A-Za-z\u00C0-\u024F_]+/g;
@@ -28,6 +29,7 @@ export interface SearchQueryInput {
   status?: string;
   mode?: string;
   detailLevel?: "compact" | "full";
+  includeLinks?: boolean;
   limit?: number;
 }
 
@@ -219,6 +221,22 @@ export class HybridSearchEngine {
     }
 
     const finalHits = hits.slice(0, cappedLimit);
+    if (finalHits.length > 0) {
+      const linkMap = getLinksForIds(
+        this.db,
+        finalHits.map((h) => String(h.id))
+      );
+      for (const hit of finalHits) {
+        const edges = linkMap.get(String(hit.id));
+        if (!edges || edges.length === 0) continue;
+        if (detailLevel === "full" || input.includeLinks) {
+          hit.links = edges;
+        } else {
+          hit.link_count = edges.length;
+        }
+      }
+    }
+
     return {
       hits: finalHits,
       total: finalHits.length,

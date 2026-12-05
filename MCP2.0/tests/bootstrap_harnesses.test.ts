@@ -16,6 +16,7 @@ import {
   inspectEnvironment,
 } from "../src/harness_adapters.js";
 import { Database } from "../src/memory_engine/db.js";
+import { GlobalRulesStore } from "../src/memory_engine/global_rules.js";
 import { HybridSearchEngine } from "../src/memory_engine/hybrid_search.js";
 import { MemoryStore } from "../src/memory_engine/memory_store.js";
 
@@ -99,12 +100,34 @@ test("bootstrap scans stack, seeds SQLite, and configures all harnesses in pure 
     assert.ok("PreToolUse" in claudeSettings.hooks);
 
     const hookScript = path.join(ws, ".claude", "hooks", "mcp2_pretool.mjs");
+    const yamlBlock = spawnSync(process.execPath, [hookScript], {
+      input: JSON.stringify({ tool_name: "Write", tool_input: { file_path: "docs/SPEC.yaml" } }),
+      encoding: "utf8",
+    });
+    assert.equal(yamlBlock.status, 2);
+    assert.ok(yamlBlock.stderr.includes("mcp2-core"));
+
+    // Markdown doc writes redirect to mcp2-core (keeps .md/.yaml/.yml and auto-captures memory)
     const mdBlock = spawnSync(process.execPath, [hookScript], {
       input: JSON.stringify({ tool_name: "Write", tool_input: { file_path: "docs/SPEC.md" } }),
       encoding: "utf8",
     });
     assert.equal(mdBlock.status, 2);
-    assert.ok(mdBlock.stderr.includes("mcp2-core"));
+    assert.ok(mdBlock.stderr.includes("YAML/MD"));
+
+    // Legacy .mdc rules outside ignored harness dirs redirect for auto->YAML conversion
+    const mdcBlock = spawnSync(process.execPath, [hookScript], {
+      input: JSON.stringify({ tool_name: "Write", tool_input: { file_path: "docs/ts.mdc" } }),
+      encoding: "utf8",
+    });
+    assert.equal(mdcBlock.status, 2);
+    assert.ok(mdcBlock.stderr.includes("auto->YAML"));
+
+    const claudeMdAllow = spawnSync(process.execPath, [hookScript], {
+      input: JSON.stringify({ tool_name: "Write", tool_input: { file_path: "CLAUDE.md" } }),
+      encoding: "utf8",
+    });
+    assert.equal(claudeMdAllow.status, 0);
 
     const tsAllow = spawnSync(process.execPath, [hookScript], {
       input: JSON.stringify({ tool_name: "Write", tool_input: { file_path: "src/index.ts" } }),
@@ -112,7 +135,7 @@ test("bootstrap scans stack, seeds SQLite, and configures all harnesses in pure 
     });
     assert.equal(tsAllow.status, 0);
 
-    // Cursor .mdc rules
+    // Cursor .mdc rules catch md/yaml/json so MCP converts them to YAML
     const memMdc = fs.readFileSync(path.join(ws, ".cursor", "rules", "mcp2-memory.mdc"), "utf8");
     const docsMdc = fs.readFileSync(path.join(ws, ".cursor", "rules", "mcp2-docs.mdc"), "utf8");
     assert.ok(memMdc.includes("alwaysApply: true"));
@@ -223,4 +246,109 @@ test("global client adapters configure Claude Desktop, Copilot, Cursor, OpenCode
   assert.ok("claude_desktop" in snippets);
   assert.ok("vscode_copilot" in snippets);
   assert.ok("streamable_http_server" in snippets);
+});
+
+test("claude PreToolUse hook dynamically follows workspace_prefs updates in SQLite", () => {
+  const dir = makeTempDir("mcp2-hook-dyn-");
+  const ws = path.join(dir, "app");
+  fs.mkdirSync(path.join(ws, ".claude"), { recursive: true });
+  const dbPath = path.join(dir, "knowledge.db");
+  const settings = loadSettings({ dbPath, workspace: ws });
+  const db = new Database(dbPath);
+
+  try {
+    const mem = new MemoryStore(db);
+    const boot = bootstrapWorkspace({
+      db,
+      memory: mem,
+      workspaceRoot: ws,
+      serverPackageRoot: settings.packageRoot,
+      harness: "claude",
+    });
+    const projectId = String(boot.project_id);
+    const hookScript = path.join(ws, ".claude", "hooks", "mcp2_pretool.mjs");
+
+    // 1. Default policy: package.json is in blocked_paths (passes through hook without redirect)
+    const pkgPass = spawnSync(process.execPath, [hookScript], {
+      input: JSON.stringify({ tool_name: "Write", tool_input: { file_path: "package.json" } }),
+      encoding: "utf8",
+    });
+    assert.equal(pkgPass.status, 0);
+
+    // 2. Restrict managed_extensions to [".yaml", ".md"] and block ".yml" in SQLite
+    db.upsertWorkspacePrefs({
+      projectId,
+      workspaceRoot: ws,
+      managedExtensions: [".yaml", ".md"],
+      blockedExtensions: [".yml"],
+      allowedPaths: ["docs/**"],
+      configured: true,
+    });
+
+    // docs/guide.yaml and docs/guide.md inside allowed_paths redirect to MCP (exit 2)
+    const yamlRedirect = spawnSync(process.execPath, [hookScript], {
+      input: JSON.stringify({ tool_name: "Write", tool_input: { file_path: "docs/guide.yaml" } }),
+      encoding: "utf8",
+    });
+    assert.equal(yamlRedirect.status, 2);
+
+    const mdRedirect = spawnSync(process.execPath, [hookScript], {
+      input: JSON.stringify({ tool_name: "Write", tool_input: { file_path: "docs/guide.md" } }),
+      encoding: "utf8",
+    });
+    assert.equal(mdRedirect.status, 2);
+
+    // config.yml is now in blocked_extensions -> NOT redirected to MCP (exit 0)
+    const ymlPass = spawnSync(process.execPath, [hookScript], {
+      input: JSON.stringify({ tool_name: "Write", tool_input: { file_path: "config.yml" } }),
+      encoding: "utf8",
+    });
+    assert.equal(ymlPass.status, 0);
+
+    // root.yaml and README.md outside allowed_paths ("docs/**") -> NOT redirected (exit 0)
+    const outsidePass = spawnSync(process.execPath, [hookScript], {
+      input: JSON.stringify({ tool_name: "Write", tool_input: { file_path: "root.yaml" } }),
+      encoding: "utf8",
+    });
+    assert.equal(outsidePass.status, 0);
+
+    const outsideMdPass = spawnSync(process.execPath, [hookScript], {
+      input: JSON.stringify({ tool_name: "Write", tool_input: { file_path: "README.md" } }),
+      encoding: "utf8",
+    });
+    assert.equal(outsideMdPass.status, 0);
+
+    // Restricting managedExtensions strictly to [".yaml"] lets native agent write docs/guide.md directly (exit 0)
+    db.upsertWorkspacePrefs({
+      projectId,
+      workspaceRoot: ws,
+      managedExtensions: [".yaml"],
+      blockedExtensions: [".yml"],
+      allowedPaths: ["docs/**"],
+      configured: true,
+    });
+    const mdAllowedPass = spawnSync(process.execPath, [hookScript], {
+      input: JSON.stringify({ tool_name: "Write", tool_input: { file_path: "docs/guide.md" } }),
+      encoding: "utf8",
+    });
+    assert.equal(mdAllowedPass.status, 0);
+
+    // SessionStart hook outputs project-independent global_rules alongside project memory
+    const rules = new GlobalRulesStore(db);
+    rules.upsert({
+      ruleKey: "strict-ts",
+      category: "coding",
+      title: "Validar con Zod",
+      instruction: "Usar Zod en payloads externos.",
+      enforcement: "required",
+      appliesToHarnesses: ["claude"],
+    });
+    const sessionHook = path.join(ws, ".claude", "hooks", "mcp2_session_start.mjs");
+    const sessionOut = spawnSync(process.execPath, [sessionHook], { encoding: "utf8" });
+    assert.equal(sessionOut.status, 0);
+    const parsedOut = JSON.parse(sessionOut.stdout) as { additionalContext: string };
+    assert.ok(parsedOut.additionalContext.includes("Validar con Zod"));
+  } finally {
+    db.close();
+  }
 });

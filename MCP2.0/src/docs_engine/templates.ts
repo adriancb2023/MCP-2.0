@@ -3,62 +3,111 @@
 import fs from "node:fs";
 import path from "node:path";
 import { Eta } from "eta";
+import YAML from "yaml";
 
 import { atomicWriteText, resolveSafePath, summarizeDiff } from "../security.js";
+import { markdownToYaml, resolveDocTargetPath, structuredDataToMarkdown } from "./md_to_yaml.js";
+
+const ALLOWED_YAML_EXTS = new Set([".yaml", ".yml"]);
+const ALLOWED_DOC_EXTS = new Set([".yaml", ".yml", ".md"]);
+
+export function isYamlFilePath(filePath: string): boolean {
+  return ALLOWED_YAML_EXTS.has(path.extname(filePath).toLowerCase());
+}
+
+export function isManagedDocFilePath(filePath: string): boolean {
+  return ALLOWED_DOC_EXTS.has(path.extname(filePath).toLowerCase());
+}
 
 export interface TemplateMeta {
   file: string;
   description: string;
+  ext: string;
+  harnesses?: string[];
   required: string[];
   optional: string[];
 }
 
 export const TEMPLATE_METADATA: Record<string, TemplateMeta> = {
   adr: {
-    file: "adr.md.eta",
-    description: "Architecture Decision Record (.md)",
+    file: "adr.yaml.eta",
+    description: "Architecture Decision Record (.yaml)",
+    ext: ".yaml",
     required: ["title", "context", "decision"],
     optional: ["number", "status", "date", "consequences", "supersedes", "tags"],
   },
   readme: {
-    file: "readme.md.eta",
-    description: "Project README (.md)",
+    file: "readme.yaml.eta",
+    description: "Project README (.yaml)",
+    ext: ".yaml",
     required: ["name", "summary"],
     optional: ["stack", "install", "usage", "sections"],
   },
   skill: {
-    file: "skill.md.eta",
-    description: "Agent Skill definition (SKILL.md)",
+    file: "skill.yaml.eta",
+    description: "Agent Skill definition (.yaml)",
+    ext: ".yaml",
+    harnesses: ["antigravity", "claude", "opencode"],
     required: ["name", "description", "rules"],
     optional: ["examples"],
   },
   agents: {
-    file: "agents.md.eta",
-    description: "Repository AGENTS.md instructions",
+    file: "agents.yaml.eta",
+    description: "Repository agents instructions (.yaml)",
+    ext: ".yaml",
+    harnesses: ["opencode", "antigravity", "codex"],
     required: ["project_name"],
     optional: ["stack", "commands", "rules"],
+  },
+  "cursor-rule": {
+    file: "cursor-rule.yaml.eta",
+    description: "Cursor IDE rule config (.yaml)",
+    ext: ".yaml",
+    harnesses: ["cursor"],
+    required: ["description", "rules"],
+    optional: ["title", "globs", "always_apply"],
+  },
+  "copilot-instructions": {
+    file: "copilot-instructions.yaml.eta",
+    description: "VS Code / GitHub Copilot instructions (.yaml)",
+    ext: ".yaml",
+    harnesses: ["vscode", "copilot"],
+    required: ["title", "rules"],
+    optional: ["apply_to"],
+  },
+  "claude-rule": {
+    file: "claude-rule.yaml.eta",
+    description: "Claude Code modular rule (.yaml)",
+    ext: ".yaml",
+    harnesses: ["claude"],
+    required: ["title", "rules"],
+    optional: ["paths"],
   },
   "github-workflow": {
     file: "github-workflow.yml.eta",
     description: "GitHub Actions CI workflow (.yml)",
+    ext: ".yml",
     required: ["name", "runtime"],
     optional: ["branches", "install_cmd", "lint_cmd", "test_cmd"],
   },
   compose: {
     file: "compose.yml.eta",
     description: "Docker Compose service file (.yml)",
+    ext: ".yml",
     required: ["services"],
     optional: ["project_name", "networks", "volumes"],
   },
   "decisions-export": {
-    file: "decisions_export.md.eta",
-    description: "Exported decisions & context report (.md)",
+    file: "decisions_export.yaml.eta",
+    description: "Exported decisions & context report (.yaml)",
+    ext: ".yaml",
     required: ["entries"],
     optional: ["project_id"],
   },
   "pitfalls-export": {
-    file: "pitfalls_export.md.eta",
-    description: "Exported cross-project pitfalls & fixes (.md)",
+    file: "pitfalls_export.yaml.eta",
+    description: "Exported cross-project pitfalls & fixes (.yaml)",
+    ext: ".yaml",
     required: ["entries"],
     optional: ["project_id"],
   },
@@ -91,15 +140,25 @@ export class TemplateEngine {
       if (!fs.existsSync(dir)) continue;
       for (const file of fs.readdirSync(dir).sort()) {
         if (
-          file.endsWith(".eta") ||
-          file.endsWith(".md") ||
+          file.endsWith(".yaml.eta") ||
+          file.endsWith(".yml.eta") ||
           file.endsWith(".yml") ||
-          file.endsWith(".yaml")
+          file.endsWith(".yaml") ||
+          file.endsWith(".md")
         ) {
+          const isMd = file.endsWith(".md");
           items.push({
             template: file.replace(/\.[^.]+\.eta$/, "").replace(/\.eta$/, ""),
             file,
-            description: `Workspace template (${dir})`,
+            ext:
+              file.endsWith(".yml") || file.endsWith(".yml.eta")
+                ? ".yml"
+                : isMd || file.endsWith(".md.eta")
+                  ? ".md"
+                  : ".yaml",
+            description: isMd
+              ? `Workspace Markdown template (${dir})`
+              : `Workspace YAML template (${dir})`,
             required: [],
             optional: [],
           });
@@ -128,30 +187,8 @@ export class TemplateEngine {
     return items;
   }
 
-  render(
-    templateName: string,
-    variables: Record<string, unknown> = {},
-    extraDirs: string[] = []
-  ): string {
-    const meta = TEMPLATE_METADATA[templateName];
-    let filename = meta ? meta.file : templateName;
-
-    if (!filename.endsWith(".eta") && !fs.existsSync(path.join(this.templatesDir, filename))) {
-      const files = fs.existsSync(this.templatesDir) ? fs.readdirSync(this.templatesDir) : [];
-      const candidate = files.find((f) => f.startsWith(templateName) && f.endsWith(".eta"));
-      if (candidate) filename = candidate;
-    }
-
-    if (meta) {
-      const missing = meta.required.filter((req) => !(req in variables));
-      if (missing.length > 0) {
-        throw new Error(
-          `Template ${JSON.stringify(templateName)} missing required vars: ${missing.join(", ")}`
-        );
-      }
-    }
-
-    const ctx: Record<string, unknown> = {
+  private buildTemplateCtx(variables: Record<string, unknown>): Record<string, unknown> {
+    return {
       number: "0001",
       status: "Accepted",
       date: "",
@@ -173,48 +210,179 @@ export class TemplateEngine {
       install_cmd: null,
       lint_cmd: null,
       test_cmd: null,
+      yamlDoc: (obj: unknown) => YAML.stringify(obj, { indent: 2 }),
       ...variables,
     };
+  }
 
-    for (const dir of extraDirs) {
-      if (!fs.existsSync(dir)) continue;
-      const candidate = path.join(dir, filename);
-      if (fs.existsSync(candidate)) {
-        if (filename.endsWith(".eta")) {
+  private renderNativeMarkdownTemplate(
+    templateName: string,
+    variables: Record<string, unknown>,
+    extraDirs: string[]
+  ): string | null {
+    const cleanName = templateName.trim();
+    const stem = cleanName.replace(/\.(md|markdown|md\.eta|yaml|yml|yaml\.eta|yml\.eta)$/i, "");
+    const ctx = this.buildTemplateCtx(variables);
+    const interpolate = (rawTpl: string): string =>
+      rawTpl.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_, k: string) =>
+        k in ctx ? String(ctx[k] ?? "") : `{{${k}}}`
+      );
+
+    for (const dir of [...extraDirs, ...(this.customDir ? [this.customDir] : [])]) {
+      if (!dir || !fs.existsSync(dir)) continue;
+      for (const candName of [`${stem}.md.eta`, `${stem}.md`, `${stem}.markdown`]) {
+        const candidate = path.join(dir, candName);
+        if (!fs.existsSync(candidate)) continue;
+        if (candName.endsWith(".eta")) {
           const wsEta = new Eta({ views: dir, autoEscape: false, autoTrim: false });
-          return wsEta.render(`./${filename}`, ctx);
+          return wsEta.render(`./${candName}`, ctx);
         }
-        return fs.readFileSync(candidate, "utf8").replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_, k: string) =>
-          k in ctx ? String(ctx[k] ?? "") : `{{${k}}}`
+        return interpolate(fs.readFileSync(candidate, "utf8"));
+      }
+    }
+    return null;
+  }
+
+  render(
+    templateName: string,
+    variables: Record<string, unknown> = {},
+    extraDirs: string[] = []
+  ): string {
+    const cleanName = templateName.trim();
+    const stemFromLegacy = cleanName.replace(/\.(md|markdown|mdc|json)$/i, "");
+    const meta = TEMPLATE_METADATA[cleanName] ?? TEMPLATE_METADATA[stemFromLegacy];
+    let filename = meta ? meta.file : cleanName;
+
+    if (!filename.endsWith(".eta") && !fs.existsSync(path.join(this.templatesDir, filename))) {
+      const files = fs.existsSync(this.templatesDir) ? fs.readdirSync(this.templatesDir) : [];
+      const candidate = files.find(
+        (f) => (f.startsWith(cleanName) || f.startsWith(stemFromLegacy)) && f.endsWith(".eta")
+      );
+      if (candidate) filename = candidate;
+    }
+
+    if (meta) {
+      const missing = meta.required.filter((req) => !(req in variables));
+      if (missing.length > 0) {
+        throw new Error(
+          `Template ${JSON.stringify(templateName)} missing required vars: ${missing.join(", ")}`
         );
       }
     }
-    if (this.customEta && this.customDir && fs.existsSync(path.join(this.customDir, filename))) {
-      return this.customEta.render(`./${filename}`, ctx);
+
+    const ctx = this.buildTemplateCtx(variables);
+
+    const interpolateLegacy = (rawTpl: string): string =>
+      rawTpl.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_, k: string) =>
+        k in ctx ? String(ctx[k] ?? "") : `{{${k}}}`
+      );
+
+    let rendered: string | null = null;
+    for (const dir of extraDirs) {
+      if (!fs.existsSync(dir)) continue;
+      // Prefer YAML variants in extraDirs, fallback to legacy `.md` template auto-converted to YAML.
+      const candidates = meta
+        ? [filename]
+        : [
+            filename,
+            `${stemFromLegacy}.yaml.eta`,
+            `${stemFromLegacy}.yml.eta`,
+            `${stemFromLegacy}.yaml`,
+            `${stemFromLegacy}.yml`,
+            `${stemFromLegacy}.md`,
+          ];
+      for (const candName of candidates) {
+        const candidate = path.join(dir, candName);
+        if (!fs.existsSync(candidate)) continue;
+        if (candName.endsWith(".eta")) {
+          const wsEta = new Eta({ views: dir, autoEscape: false, autoTrim: false });
+          rendered = wsEta.render(`./${candName}`, ctx);
+        } else if (candName.endsWith(".md") || candName.endsWith(".markdown")) {
+          rendered = markdownToYaml(interpolateLegacy(fs.readFileSync(candidate, "utf8")));
+        } else {
+          rendered = interpolateLegacy(fs.readFileSync(candidate, "utf8"));
+        }
+        break;
+      }
+      if (rendered !== null) break;
     }
-    if (!fs.existsSync(path.join(this.templatesDir, filename))) {
-      throw new Error(`Template ${JSON.stringify(templateName)} not found.`);
+
+    if (rendered === null && this.customEta && this.customDir && fs.existsSync(path.join(this.customDir, filename))) {
+      rendered = this.customEta.render(`./${filename}`, ctx);
     }
-    return this.defaultEta.render(`./${filename}`, ctx);
+    if (rendered === null) {
+      if (!fs.existsSync(path.join(this.templatesDir, filename))) {
+        throw new Error(`Template ${JSON.stringify(templateName)} not found.`);
+      }
+      rendered = this.defaultEta.render(`./${filename}`, ctx);
+    }
+
+    YAML.parse(rendered);
+    return rendered;
   }
 
   createFile(opts: {
     workspaceRoot: string;
     path: string;
-    template: string;
+    template?: string;
+    content?: string;
     vars?: Record<string, unknown>;
     extraDirs?: string[];
     overwrite?: boolean;
     dryRun?: boolean;
   }): Record<string, unknown> {
-    const target = resolveSafePath(opts.workspaceRoot, opts.path);
+    const resolved = resolveDocTargetPath(opts.path);
+    if (!resolved.outputFormat || !isManagedDocFilePath(resolved.outputPath)) {
+      throw new Error(
+        `YAML+Markdown mode: target ${JSON.stringify(opts.path)} must be .yaml, .yml, .md, or convertible (.json/.mdc -> .yaml, .markdown -> .md).`
+      );
+    }
+    const outputPath = resolved.outputPath;
+    const target = resolveSafePath(opts.workspaceRoot, outputPath);
     if (fs.existsSync(target) && !opts.overwrite) {
       throw new Error(
-        `Target ${JSON.stringify(opts.path)} already exists; set overwrite=true to replace it.`
+        `Target ${JSON.stringify(outputPath)} already exists; set overwrite=true to replace it.`
       );
     }
 
-    const rendered = this.render(opts.template, opts.vars ?? {}, opts.extraDirs ?? []);
+    let rendered: string;
+    if (opts.content !== undefined && (!opts.template || !opts.template.trim())) {
+      const ext = path.extname(opts.path).toLowerCase();
+      if (resolved.outputFormat === "md") {
+        rendered = opts.content.endsWith("\n") ? opts.content : `${opts.content}\n`;
+      } else if (ext === ".json") {
+        rendered = YAML.stringify(JSON.parse(opts.content), { indent: 2 });
+      } else if (ext === ".yaml" || ext === ".yml") {
+        YAML.parse(opts.content);
+        rendered = opts.content.endsWith("\n") ? opts.content : `${opts.content}\n`;
+      } else {
+        rendered = markdownToYaml(opts.content);
+      }
+    } else if (opts.template && opts.template.trim()) {
+      if (resolved.outputFormat === "md") {
+        const nativeMd = this.renderNativeMarkdownTemplate(
+          opts.template,
+          opts.vars ?? {},
+          opts.extraDirs ?? []
+        );
+        if (nativeMd !== null) {
+          rendered = nativeMd.endsWith("\n") ? nativeMd : `${nativeMd}\n`;
+        } else {
+          const yamlRendered = this.render(opts.template, opts.vars ?? {}, opts.extraDirs ?? []);
+          rendered = structuredDataToMarkdown(YAML.parse(yamlRendered));
+        }
+      } else {
+        rendered = this.render(opts.template, opts.vars ?? {}, opts.extraDirs ?? []);
+      }
+    } else if (opts.vars && Object.keys(opts.vars).length > 0) {
+      rendered =
+        resolved.outputFormat === "md"
+          ? structuredDataToMarkdown(opts.vars)
+          : YAML.stringify(opts.vars, { indent: 2 });
+    } else {
+      throw new Error("doc.create requires `template`, raw `content`, or `vars`.");
+    }
+
     const before = fs.existsSync(target) ? fs.readFileSync(target, "utf8") : "";
     const summary = summarizeDiff(before, rendered);
 
@@ -226,8 +394,11 @@ export class TemplateEngine {
     return {
       op: "doc.create",
       status: opts.dryRun ? "dry_run" : "ok",
-      template: opts.template,
+      ...(opts.template ? { template: opts.template } : {}),
       path: relPath,
+      ...(resolved.convertedFrom
+        ? { converted_from: resolved.convertedFrom, conversion: resolved.conversion }
+        : {}),
       lines: summary.total_lines,
       bytes: summary.bytes,
     };

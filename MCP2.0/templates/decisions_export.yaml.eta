@@ -1,0 +1,6 @@
+<%= it.yamlDoc({
+  kind: "decisions_export",
+  ...(it.project_id ? { project_id: it.project_id } : {}),
+  total: Array.isArray(it.entries) ? it.entries.length : 0,
+  entries: it.entries ?? [],
+}) %>

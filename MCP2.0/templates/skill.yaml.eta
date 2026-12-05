@@ -1,0 +1,7 @@
+<%= it.yamlDoc({
+  kind: "skill",
+  name: it.name,
+  description: it.description,
+  rules: it.rules ?? [],
+  ...(Array.isArray(it.examples) && it.examples.length ? { examples: it.examples } : {}),
+}) %>

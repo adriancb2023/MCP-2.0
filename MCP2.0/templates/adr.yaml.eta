@@ -1,0 +1,12 @@
+<%= it.yamlDoc({
+  kind: "adr",
+  number: String(it.number ?? "0001"),
+  title: it.title,
+  status: it.status ?? "Accepted",
+  ...(it.date ? { date: it.date } : {}),
+  ...(it.supersedes ? { supersedes: it.supersedes } : {}),
+  ...(Array.isArray(it.tags) && it.tags.length ? { tags: it.tags } : {}),
+  context: it.context,
+  decision: it.decision,
+  ...(Array.isArray(it.consequences) && it.consequences.length ? { consequences: it.consequences } : {}),
+}) %>

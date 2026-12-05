@@ -10,6 +10,9 @@ import {
   normalizeTags,
   utcNow,
 } from "./db.js";
+import { createValidatedLink, getLinksForIds, LINK_RELATIONS, type LinkRelation } from "./links.js";
+
+export { LINK_RELATIONS, type LinkRelation };
 
 export const MEMORY_KINDS = [
   "context",
@@ -25,17 +28,9 @@ export const MEMORY_KIND_ALIASES: Record<string, MemoryKind> = {
   preference: "convention",
 };
 export const MEMORY_STATUSES = ["active", "superseded", "deprecated"] as const;
-export const LINK_RELATIONS = [
-  "caused_by",
-  "solved_by",
-  "supersedes",
-  "relates_to",
-  "enforced_by",
-] as const;
 
 export type MemoryKind = (typeof MEMORY_KINDS)[number];
 export type MemoryStatus = (typeof MEMORY_STATUSES)[number];
-export type LinkRelation = (typeof LINK_RELATIONS)[number];
 
 export interface UpsertMemoryInput {
   kind: string;
@@ -225,24 +220,21 @@ export class MemoryStore {
     from_id: string;
     to_id: string;
     relation: string;
+    from?: unknown;
+    to?: unknown;
   } {
-    if (!LINK_RELATIONS.includes(relation as LinkRelation)) {
-      throw new Error(`Unsupported relation: ${JSON.stringify(relation)}`);
-    }
-    this.db.conn
-      .prepare(
-        `INSERT OR IGNORE INTO knowledge_links (from_id, to_id, relation, created_at)
-         VALUES (?, ?, ?, ?)`
-      )
-      .run(fromId, toId, relation, utcNow());
-    return { from_id: fromId, to_id: toId, relation };
+    return createValidatedLink(this.db, fromId, toId, relation);
   }
 
   get(entryId: string, detailLevel: "compact" | "full" = "full"): Record<string, unknown> | null {
     const row = this.db.conn
       .prepare("SELECT * FROM memory_entries WHERE id = ?")
       .get(entryId) as DbRow | undefined;
-    return row ? formatMemoryRow(row, detailLevel) : null;
+    if (!row) return null;
+    const formatted = formatMemoryRow(row, detailLevel);
+    const links = getLinksForIds(this.db, [entryId]).get(entryId);
+    if (links && links.length > 0) formatted.links = links;
+    return formatted;
   }
 
   getIndex(): Record<string, unknown> {
@@ -294,12 +286,31 @@ export class MemoryStore {
       )
       .all();
 
+    const globalRulesCount = (
+      this.db.conn.prepare("SELECT COUNT(*) AS cnt FROM global_rules WHERE enabled = 1").get() as {
+        cnt: number;
+      }
+    ).cnt;
+
+    const topGlobalRules = this.db.conn
+      .prepare(
+        `SELECT id, rule_key, category, title, enforcement
+         FROM global_rules
+         WHERE enabled = 1
+         ORDER BY CASE enforcement WHEN 'required' THEN 1 WHEN 'guideline' THEN 2 ELSE 3 END,
+                  priority ASC, updated_at DESC
+         LIMIT 6`
+      )
+      .all();
+
     return {
       projects,
       active_memory_counts: activeMemCounts,
       code_knowledge_counts: kbCounts,
+      global_rules_count: Number(globalRulesCount),
       recent_decisions: recentDecisions,
       top_code_knowledge: topCodeKnowledge,
+      active_global_rules: topGlobalRules,
     };
   }
 
@@ -329,6 +340,20 @@ export class MemoryStore {
       )
       .all(projectId) as DbRow[];
 
+    const formatted = rows.map((r) => formatMemoryRow(r, "compact"));
+    if (formatted.length > 0) {
+      const linkMap = getLinksForIds(
+        this.db,
+        formatted.map((e) => String(e.id))
+      );
+      for (const entry of formatted) {
+        const edges = linkMap.get(String(entry.id));
+        if (edges && edges.length > 0) {
+          entry.links = edges;
+        }
+      }
+    }
+
     return {
       project: {
         id: proj?.id ?? projectId,
@@ -336,7 +361,7 @@ export class MemoryStore {
         root_path: proj?.root_path ?? null,
         stack: proj ? loadJsonList(proj.stack_json) : [],
       },
-      entries: rows.map((r) => formatMemoryRow(r, "compact")),
+      entries: formatted,
     };
   }
 

@@ -10,6 +10,7 @@ import {
   normalizeTags,
   utcNow,
 } from "./db.js";
+import { getLinksForIds } from "./links.js";
 
 export const KB_KINDS = [
   "error_fix",
@@ -225,6 +226,10 @@ export class CodeKnowledgeBase {
     const row = this.db.conn
       .prepare("SELECT * FROM code_knowledge WHERE id = ?")
       .get(entryId) as DbRow | undefined;
-    return row ? formatKbRow(row, detailLevel) : null;
+    if (!row) return null;
+    const formatted = formatKbRow(row, detailLevel);
+    const links = getLinksForIds(this.db, [entryId]).get(entryId);
+    if (links && links.length > 0) formatted.links = links;
+    return formatted;
   }
 }

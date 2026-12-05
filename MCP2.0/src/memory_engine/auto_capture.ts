@@ -35,6 +35,17 @@ function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+function buildBoundedExcerpt(raw: string, maxChars = 4800): string | null {
+  const clean = raw
+    .split(/\r?\n/)
+    .map((l) => l.trimEnd())
+    .filter((l) => l.trim().length > 0)
+    .join("\n")
+    .trim();
+  if (!clean) return null;
+  return clean.length <= maxChars ? clean : `${clean.slice(0, maxChars - 3)}...`;
+}
+
 export class AutoCapture {
   constructor(
     private readonly memory: MemoryStore,
@@ -76,15 +87,17 @@ export class AutoCapture {
       return capturedIds;
     }
 
-    if (opts.relPath.toLowerCase().endsWith(".md")) {
-      return this.captureMarkdownMap(opts.workspaceRoot, opts.projectId, opts.relPath);
+    const lower = opts.relPath.toLowerCase();
+    if (lower.endsWith(".yaml") || lower.endsWith(".yml")) {
+      return this.captureFileUpdate({
+        workspaceRoot: opts.workspaceRoot,
+        projectId: opts.projectId,
+        relPath: opts.relPath,
+      });
     }
 
-    if (
-      opts.template === "compose" ||
-      path.basename(opts.relPath).toLowerCase().startsWith("docker-compose")
-    ) {
-      return this.captureManifest(opts.workspaceRoot, opts.projectId, opts.relPath);
+    if (lower.endsWith(".md") || lower.endsWith(".mdc")) {
+      return this.captureMarkdownMap(opts.workspaceRoot, opts.projectId, opts.relPath);
     }
 
     return capturedIds;
@@ -95,10 +108,91 @@ export class AutoCapture {
     projectId: string;
     relPath: string;
   }): string[] {
-    if (path.basename(opts.relPath).toLowerCase().endsWith(".md")) {
+    const lower = path.basename(opts.relPath).toLowerCase();
+    if (lower.endsWith(".yaml") || lower.endsWith(".yml")) {
+      const manifestIds = this.captureManifest(opts.workspaceRoot, opts.projectId, opts.relPath);
+      if (manifestIds.length > 0) return manifestIds;
+      return this.captureYamlDocument(opts.workspaceRoot, opts.projectId, opts.relPath);
+    }
+    if (lower.endsWith(".md") || lower.endsWith(".mdc")) {
       return this.captureMarkdownMap(opts.workspaceRoot, opts.projectId, opts.relPath);
     }
     return this.captureManifest(opts.workspaceRoot, opts.projectId, opts.relPath);
+  }
+
+  private captureYamlDocument(
+    workspaceRoot: string,
+    projectId: string,
+    relPath: string
+  ): string[] {
+    const target = resolveSafePath(workspaceRoot, relPath);
+    if (!fs.existsSync(target)) return [];
+
+    let parsed: unknown;
+    try {
+      parsed = YAML.parse(fs.readFileSync(target, "utf8"));
+    } catch {
+      return [];
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return [];
+    const doc = parsed as Record<string, unknown>;
+    const topKeys = Object.keys(doc);
+    if (topKeys.length === 0) return [];
+
+    const docKind = String(doc.kind ?? "").trim().toLowerCase();
+    const titleText = String(doc.title ?? doc.name ?? doc.description ?? "").trim();
+    const stem = path.basename(relPath, path.extname(relPath)).toLowerCase();
+
+    if (docKind === "adr" && titleText && doc.decision) {
+      const res = this.memory.upsert({
+        projectId,
+        kind: "structural_decision",
+        title: titleText,
+        summary: String(doc.decision).trim(),
+        details: doc.context ? String(doc.context).trim() : null,
+        tags: [
+          ...(Array.isArray(doc.tags) ? doc.tags.map((t) => String(t)) : []),
+          "adr",
+          "yaml",
+        ],
+        sourceFiles: [relPath],
+        projectRoot: path.resolve(workspaceRoot),
+      });
+      return [res.id];
+    }
+
+    const summaryParts: string[] = [];
+    if (doc.summary) summaryParts.push(String(doc.summary).trim());
+    if (doc.description && doc.description !== doc.summary) {
+      summaryParts.push(String(doc.description).trim());
+    }
+    if (doc.sections && typeof doc.sections === "object" && !Array.isArray(doc.sections)) {
+      const secKeys = Object.keys(doc.sections as Record<string, unknown>).slice(0, 12);
+      if (secKeys.length > 0) {
+        summaryParts.push(`Secciones en ${relPath}: ${secKeys.join(" | ")}`);
+      }
+    }
+    if (Array.isArray(doc.rules) && doc.rules.length > 0) {
+      summaryParts.push(
+        `Reglas (${doc.rules.length}): ${doc.rules.slice(0, 3).map((r) => String(r)).join(" | ")}`
+      );
+    }
+    if (summaryParts.length === 0) {
+      summaryParts.push(`Claves YAML en ${relPath}: ${topKeys.slice(0, 10).join(", ")}`);
+    }
+
+    const yamlDetails = buildBoundedExcerpt(YAML.stringify(doc, { indent: 2 }));
+    const res = this.memory.upsert({
+      projectId,
+      kind: "context",
+      title: titleText ? `YAML ${docKind || stem}: ${titleText}` : `YAML doc: ${relPath}`,
+      summary: summaryParts.join(" — ").slice(0, 260),
+      details: yamlDetails,
+      tags: ["yaml", "docs", ...(docKind ? [docKind] : []), stem],
+      sourceFiles: [relPath],
+      projectRoot: path.resolve(workspaceRoot),
+    });
+    return [res.id];
   }
 
   private captureMarkdownMap(
@@ -116,17 +210,29 @@ export class AutoCapture {
       return [];
     }
 
-    const headings = parseMarkdownSections(text.split(/\r?\n/))
-      .slice(0, 12)
-      .map((s) => s.title);
-    if (headings.length === 0) return [];
+    const cleanBody = text.trim();
+    if (!cleanBody) return [];
 
+    const allSections = parseMarkdownSections(cleanBody.split(/\r?\n/));
+    const h1Title = allSections.find((s) => s.level === 1)?.title ?? null;
+    const allHeadings = allSections.map((s) => s.title);
     const stem = path.basename(relPath, path.extname(relPath)).toLowerCase();
+
+    const summaryRaw =
+      allHeadings.length > 0
+        ? `Secciones en ${relPath}: ${allHeadings.join(" | ")}`
+        : `${relPath}: ${cleanBody.replace(/\s+/g, " ")}`;
+    const detailsParts = [
+      ...(allHeadings.length > 0 ? [`Secciones: ${allHeadings.join(" | ")}`] : []),
+      buildBoundedExcerpt(cleanBody, 4500) ?? "",
+    ].filter(Boolean);
+
     const res = this.memory.upsert({
       projectId,
       kind: "context",
-      title: `Doc map: ${relPath}`,
-      summary: `Secciones en ${relPath}: ${headings.join(" | ")}`,
+      title: h1Title ? `Doc ${stem}: ${h1Title}` : `Doc map: ${relPath}`,
+      summary: summaryRaw.slice(0, 260),
+      details: detailsParts.join("\n\n").slice(0, 4800) || null,
       tags: ["docs", "markdown", stem],
       sourceFiles: [relPath],
       projectRoot: path.resolve(workspaceRoot),

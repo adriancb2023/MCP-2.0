@@ -1,0 +1,7 @@
+<%= it.yamlDoc({
+  kind: "agents",
+  project_name: it.project_name,
+  ...(Array.isArray(it.stack) && it.stack.length ? { stack: it.stack } : {}),
+  ...(it.commands && Object.keys(it.commands).length ? { commands: it.commands } : {}),
+  rules: it.rules ?? [],
+}) %>

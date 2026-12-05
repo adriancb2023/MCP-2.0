@@ -1,0 +1,8 @@
+<%= it.yamlDoc({
+  kind: "cursor_rule",
+  description: it.description,
+  ...(it.title ? { title: it.title } : {}),
+  ...(it.globs ? { globs: it.globs } : {}),
+  always_apply: Boolean(it.always_apply),
+  rules: it.rules ?? [],
+}) %>

@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, test } from "node:test";
+import YAML from "yaml";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { toNodeHandler } from "@modelcontextprotocol/node";
@@ -78,7 +79,7 @@ test("e2e stdio server supports MCP 2.0 tools, resources, skills, and persistenc
           {
             op: "doc.create",
             template: "adr",
-            path: "docs/adr/0001-auth.md",
+            path: "docs/adr/0001-auth.yaml",
             vars: {
               title: "Tokens stateless JWT",
               context: "Escalado horizontal sin sesiones.",
@@ -118,7 +119,12 @@ test("e2e stdio server supports MCP 2.0 tools, resources, skills, and persistenc
     await client1.close();
   }
 
-  assert.ok(fs.existsSync(path.join(ws, "docs", "adr", "0001-auth.md")));
+  assert.ok(fs.existsSync(path.join(ws, "docs", "adr", "0001-auth.yaml")));
+  const parsedAuthAdr = YAML.parse(
+    fs.readFileSync(path.join(ws, "docs", "adr", "0001-auth.yaml"), "utf8")
+  ) as { kind: string; title: string };
+  assert.equal(parsedAuthAdr.kind, "adr");
+  assert.equal(parsedAuthAdr.title, "Tokens stateless JWT");
   const yamlText = fs.readFileSync(path.join(ws, "config.yml"), "utf8");
   assert.ok(yamlText.includes("# Config base"));
   assert.ok(yamlText.includes("9090"));
@@ -218,7 +224,7 @@ test("e2e onboarding detects read-only harness, surfaces workspace templates, an
   fs.writeFileSync(path.join(ws, ".aidlc-env"), "AIDLC_DEFAULT_MODEL=default\n", "utf8");
   fs.writeFileSync(
     path.join(ws, ".aidlc-orchestrator", "templates", "feature-spec.md"),
-    "# Spec: {{title}}\n",
+    "# Spec: {{title}}\n\n## Alcance\n- Responsive\n- Fast\n",
     "utf8"
   );
 
@@ -234,7 +240,7 @@ test("e2e onboarding detects read-only harness, surfaces workspace templates, an
 
   await client.connect(transport);
   try {
-    // 1. First search triggers onboarding and surfaces workspace templates
+    // 1. First search triggers onboarding and surfaces workspace templates (.md legacy noted)
     const firstSearch = await client.callTool({
       name: "search",
       arguments: { target: "templates" },
@@ -247,7 +253,7 @@ test("e2e onboarding detects read-only harness, surfaces workspace templates, an
     assert.equal(firstPayload.onboarding?.detected_harness, "aidlc");
     assert.ok(firstPayload.templates.some((t) => t.template === "feature-spec.md"));
 
-    // 2. Configure workspace preferences and create a file under @docs/
+    // 2. Agent keeps @docs/01-landing.md as clean Markdown and creates structured @docs/02-adr.yaml
     const configRes = await client.callTool({
       name: "execute",
       arguments: {
@@ -255,7 +261,7 @@ test("e2e onboarding detects read-only harness, surfaces workspace templates, an
           {
             op: "workspace.configure",
             docs_dir: "aidlc-docs",
-            managed_extensions: [".md", ".yaml"],
+            managed_extensions: [".yaml", ".yml", ".md"],
             auto_capture: true,
           },
           {
@@ -264,19 +270,34 @@ test("e2e onboarding detects read-only harness, surfaces workspace templates, an
             path: "@docs/01-landing.md",
             vars: { title: "Landing Page" },
           },
+          {
+            op: "doc.create",
+            template: "adr",
+            path: "@docs/02-adr.yaml",
+            vars: { title: "Landing ADR", context: "Greenfield", decision: "Use Astro" },
+          },
         ],
       },
     });
     const configPayload = JSON.parse(String((configRes.content[0] as { text?: string }).text)) as {
       onboarding?: unknown;
-      results: Array<{ path?: string }>;
+      results: Array<{ path?: string; converted_from?: string }>;
     };
     assert.equal(configPayload.onboarding, undefined);
     assert.equal(configPayload.results[1]?.path, "aidlc-docs/01-landing.md");
-    assert.ok(fs.existsSync(path.join(ws, "aidlc-docs", "01-landing.md")));
-    assert.ok(
-      fs.readFileSync(path.join(ws, "aidlc-docs", "01-landing.md"), "utf8").includes("# Spec: Landing Page")
-    );
+    assert.equal(configPayload.results[1]?.converted_from, undefined);
+    assert.equal(fs.existsSync(path.join(ws, "aidlc-docs", "01-landing.yaml")), false);
+    const mdLanding = fs.readFileSync(path.join(ws, "aidlc-docs", "01-landing.md"), "utf8");
+    assert.ok(mdLanding.includes("# Spec: Landing Page"));
+    assert.ok(mdLanding.includes("## Alcance"));
+    assert.ok(mdLanding.includes("- Responsive"));
+
+    assert.equal(configPayload.results[2]?.path, "aidlc-docs/02-adr.yaml");
+    const parsedAdr = YAML.parse(
+      fs.readFileSync(path.join(ws, "aidlc-docs", "02-adr.yaml"), "utf8")
+    ) as { title: string; decision: string };
+    assert.equal(parsedAdr.title, "Landing ADR");
+    assert.equal(parsedAdr.decision, "Use Astro");
 
     // 3. Subsequent searches no longer emit onboarding
     const secondSearch = await client.callTool({
@@ -363,7 +384,7 @@ test("e2e universal client compatibility: clean tool schemas, prompts, annotatio
           {
             op: "doc.create",
             template: "adr",
-            path: "@docs/0001-beta.md",
+            path: "@docs/0001-beta.yaml",
             vars: { title: "Beta ADR", context: "Test roots switch", decision: "Use roots" },
           },
         ],
@@ -375,7 +396,7 @@ test("e2e universal client compatibility: clean tool schemas, prompts, annotatio
     };
     assert.equal(execPayload.project_id, deriveProjectId(repoB));
     assert.equal(execPayload.workspace_source, "mcp_roots");
-    assert.ok(fs.existsSync(path.join(repoB, "docs", "0001-beta.md")));
+    assert.ok(fs.existsSync(path.join(repoB, "docs", "0001-beta.yaml")));
   } finally {
     await client.close();
   }
@@ -432,11 +453,331 @@ test("e2e unbound global client (Claude Desktop mode): does not pollute DB with 
     const failDoc = await client.callTool({
       name: "execute",
       arguments: {
-        ops: [{ op: "doc.create", template: "adr", path: "0001-bad.md", vars: { title: "Bad" } }],
+        ops: [{ op: "doc.create", template: "adr", path: "0001-bad.yaml", vars: { title: "Bad" } }],
       },
     });
     assert.equal(failDoc.isError, true);
     assert.ok(String((failDoc.content[0] as { text?: string }).text).includes("workspace_root"));
+  } finally {
+    await client.close();
+  }
+});
+
+test("e2e YAML + Markdown mode keeps .yaml/.yml/.md, converts .mdc/.json -> .yaml, and blocks disallowed/protected targets", async () => {
+  const dir = makeTempDir("mcp2-policy-");
+  const ws = path.join(dir, "cursor-proj");
+  fs.mkdirSync(path.join(ws, ".cursor", "rules"), { recursive: true });
+  fs.writeFileSync(path.join(ws, "package.json"), '{"name":"cursor-proj"}', "utf8");
+
+  const dbPath = path.join(dir, "global.db");
+  const settings = loadSettings({ dbPath, workspace: ws });
+  const cliJs = path.join(settings.packageRoot, "dist", "cli.js");
+
+  const client = new Client({ name: "cursor-client", version: "1.0.0" });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [cliJs, "--transport", "stdio", "--db", dbPath, "--workspace", ws],
+  });
+
+  await client.connect(transport);
+  try {
+    // 1. Inspect detected Cursor policy & templates
+    const policyRes = await client.callTool({
+      name: "search",
+      arguments: { target: "policy" },
+    });
+    const policyPayload = JSON.parse(String((policyRes.content[0] as { text?: string }).text)) as {
+      file_policy: { harness_profile: string; managed_extensions: string[]; blocked_extensions: string[] };
+      recommended_templates: string[];
+    };
+    assert.equal(policyPayload.file_policy.harness_profile, "cursor");
+    assert.deepEqual(policyPayload.file_policy.managed_extensions, [".yaml", ".yml", ".md"]);
+    assert.deepEqual(policyPayload.file_policy.blocked_extensions, []);
+    assert.ok(policyPayload.recommended_templates.includes("cursor-rule"));
+
+    // 2. Configure policy: allow .yaml and .md under docs/ or .cursor/rules/, block .yml
+    //    AND auto-convert .mdc/.json agent inputs into .yaml
+    const cfgRes = await client.callTool({
+      name: "execute",
+      arguments: {
+        ops: [
+          {
+            op: "workspace.configure",
+            harness_profile: "cursor",
+            docs_dir: "docs",
+            managed_extensions: [".yaml", ".md"],
+            blocked_extensions: [".yml"],
+            allowed_paths: ["docs/**", ".cursor/rules/**"],
+            sync_rules: true,
+            sync_harness: "cursor",
+          },
+          {
+            op: "doc.create",
+            template: "cursor-rule",
+            path: ".cursor/rules/typescript.mdc",
+            vars: {
+              description: "Reglas TS estrictas",
+              globs: "*.ts, *.tsx",
+              always_apply: false,
+              rules: ["Validar entradas con Zod", "Evitar any implícito"],
+            },
+          },
+          {
+            op: "doc.create",
+            path: "docs/0001-raw.md",
+            content: "# Auth Spec\n\n## Reglas\n- Usar JWT\n- Validar Zod\n",
+          },
+          {
+            op: "md.section",
+            path: "docs/GUIDE.md",
+            section: "Auth",
+            content: "- Tokens cortos",
+          },
+          {
+            op: "md.section",
+            path: "docs/SPEC.yaml",
+            section: "Auth",
+            content: "- Tokens cortos",
+          },
+          {
+            op: "json.patch",
+            path: "docs/config.json",
+            changes: [{ action: "set", key: "port", value: 8080 }],
+          },
+        ],
+      },
+    });
+    assert.notEqual(cfgRes.isError, true);
+    const cfgPayload = JSON.parse(String((cfgRes.content[0] as { text?: string }).text)) as {
+      results: Array<{ path?: string; converted_from?: string }>;
+    };
+
+    // Rule .mdc -> .yaml
+    assert.equal(cfgPayload.results[1]?.path, ".cursor/rules/typescript.yaml");
+    assert.equal(cfgPayload.results[1]?.converted_from, ".cursor/rules/typescript.mdc");
+    assert.equal(fs.existsSync(path.join(ws, ".cursor", "rules", "typescript.mdc")), false);
+    const parsedRule = YAML.parse(
+      fs.readFileSync(path.join(ws, ".cursor", "rules", "typescript.yaml"), "utf8")
+    ) as { kind: string; globs: string };
+    assert.equal(parsedRule.kind, "cursor_rule");
+    assert.equal(parsedRule.globs, "*.ts, *.tsx");
+
+    // Raw Markdown doc.create stays .md directly
+    assert.equal(cfgPayload.results[2]?.path, "docs/0001-raw.md");
+    assert.equal(cfgPayload.results[2]?.converted_from, undefined);
+    assert.equal(fs.existsSync(path.join(ws, "docs", "0001-raw.yaml")), false);
+    const rawMdText = fs.readFileSync(path.join(ws, "docs", "0001-raw.md"), "utf8");
+    assert.ok(rawMdText.includes("# Auth Spec"));
+    assert.ok(rawMdText.includes("- Usar JWT"));
+
+    // md.section on .md stays Markdown (.md)
+    assert.equal(cfgPayload.results[3]?.path, "docs/GUIDE.md");
+    assert.equal(fs.existsSync(path.join(ws, "docs", "GUIDE.yaml")), false);
+    const guideMdText = fs.readFileSync(path.join(ws, "docs", "GUIDE.md"), "utf8");
+    assert.ok(guideMdText.includes("## Auth"));
+    assert.ok(guideMdText.includes("- Tokens cortos"));
+
+    // md.section targeting .yaml writes structured YAML cleanly
+    assert.equal(cfgPayload.results[4]?.path, "docs/SPEC.yaml");
+    const parsedSpec = YAML.parse(
+      fs.readFileSync(path.join(ws, "docs", "SPEC.yaml"), "utf8")
+    ) as { sections: { Auth: string[] } };
+    assert.deepEqual(parsedSpec.sections.Auth, ["Tokens cortos"]);
+
+    // json.patch -> docs/config.yaml
+    assert.equal(cfgPayload.results[5]?.path, "docs/config.yaml");
+    assert.equal(fs.existsSync(path.join(ws, "docs", "config.json")), false);
+    const parsedCfg = YAML.parse(
+      fs.readFileSync(path.join(ws, "docs", "config.yaml"), "utf8")
+    ) as { port: number };
+    assert.equal(parsedCfg.port, 8080);
+
+    // 3. Protected file (package.json) and non-YAML/MD source file (.ts) remain blocked
+    const blockedProtected = await client.callTool({
+      name: "execute",
+      arguments: {
+        ops: [
+          {
+            op: "json.patch",
+            path: "package.json",
+            changes: [{ action: "set", key: "hack", value: true }],
+          },
+          {
+            op: "doc.create",
+            path: "docs/code.ts",
+            content: "console.log(1)",
+          },
+        ],
+      },
+    });
+    assert.equal(blockedProtected.isError, true);
+    const blockedPayload = JSON.parse(String((blockedProtected.content[0] as { text?: string }).text)) as {
+      policy_blocked_count: number;
+      results: Array<{ status: string; rule: string }>;
+    };
+    assert.equal(blockedPayload.policy_blocked_count, 2);
+    assert.equal(blockedPayload.results[0]?.rule, "blocked_paths");
+    assert.equal(blockedPayload.results[1]?.rule, "yaml_or_md_only");
+    assert.equal(fs.existsSync(path.join(ws, "package.yaml")), false);
+
+    // 4. .yml disabled by project policy is blocked by blocked_extensions
+    const blockedYml = await client.callTool({
+      name: "execute",
+      arguments: {
+        ops: [
+          {
+            op: "yaml.patch",
+            path: "docs/app.yml",
+            changes: [{ action: "set", key: "port", value: 3000 }],
+          },
+        ],
+      },
+    });
+    assert.equal(blockedYml.isError, true);
+    const blockedYmlPayload = JSON.parse(String((blockedYml.content[0] as { text?: string }).text)) as {
+      results: Array<{ status: string; rule: string }>;
+    };
+    assert.equal(blockedYmlPayload.results[0]?.rule, "blocked_extensions");
+
+    // 5. Path outside allowed_paths ("src/GUIDE.md") is blocked
+    const blockedPath = await client.callTool({
+      name: "execute",
+      arguments: {
+        ops: [
+          {
+            op: "doc.create",
+            template: "adr",
+            path: "src/GUIDE.md",
+            vars: { title: "Out", context: "c", decision: "d" },
+          },
+        ],
+      },
+    });
+    assert.equal(blockedPath.isError, true);
+    assert.equal(fs.existsSync(path.join(ws, "src", "GUIDE.md")), false);
+    assert.equal(fs.existsSync(path.join(ws, "src", "GUIDE.yaml")), false);
+  } finally {
+    await client.close();
+  }
+});
+
+test("e2e global_rules, memory://schema, memory://rules, and knowledge_links work across unbound and multi-repo sessions", async () => {
+  const dir = makeTempDir("mcp2-rules-e2e-");
+  const dbPath = path.join(dir, "shared.db");
+  const settings = loadSettings({ dbPath });
+  const cliJs = path.join(settings.packageRoot, "dist", "cli.js");
+
+  const client = new Client({ name: "global-rules-client", version: "1.0.0" });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [cliJs, "--transport", "stdio", "--db", dbPath],
+    cwd: os.homedir(),
+  });
+
+  await client.connect(transport);
+  try {
+    // 1. Inspect schema via search(target="schema") and resource memory://schema
+    const schemaRes = await client.callTool({
+      name: "search",
+      arguments: { target: "schema" },
+    });
+    const schemaPayload = JSON.parse(String((schemaRes.content[0] as { text?: string }).text)) as {
+      tables: Array<{ name: string }>;
+      graph_relations: { enum: string[] };
+      taxonomy: { global_rule_categories: string[] };
+    };
+    assert.ok(schemaPayload.tables.some((t) => t.name === "global_rules"));
+    assert.ok(schemaPayload.graph_relations.enum.includes("enforced_by"));
+    assert.ok(schemaPayload.taxonomy.global_rule_categories.includes("security"));
+
+    const schemaResource = await client.readResource({ uri: "memory://schema" });
+    assert.ok(String((schemaResource.contents[0] as { text?: string }).text).includes("knowledge_links"));
+
+    // 2. Save a global rule + global knowledge item and link them in unbound mode (no project)
+    const upsertRes = await client.callTool({
+      name: "execute",
+      arguments: {
+        ops: [
+          {
+            op: "rule.upsert",
+            rule_key: "no-raw-sql-concat",
+            category: "security",
+            title: "Consultas SQL parametrizadas siempre",
+            instruction: "Usar placeholders ? en node:sqlite; nunca concatenar strings.",
+            enforcement: "required",
+            priority: 1,
+            tags: ["sql", "security"],
+          },
+          {
+            op: "knowledge.record",
+            kind: "antipattern",
+            scope: "global",
+            language: "typescript",
+            title: "Interpolación SQL directa en prepare()",
+            solution: "Pasar parámetros como argumentos en .all(...params).",
+          },
+        ],
+      },
+    });
+    const upsertPayload = JSON.parse(String((upsertRes.content[0] as { text?: string }).text)) as {
+      results: Array<{ id: string }>;
+    };
+    const ruleId = upsertPayload.results[0]!.id;
+    const kbId = upsertPayload.results[1]!.id;
+
+    const linkRes = await client.callTool({
+      name: "execute",
+      arguments: {
+        ops: [
+          {
+            op: "memory.link",
+            from_id: kbId,
+            to_id: ruleId,
+            relation: "enforced_by",
+          },
+        ],
+      },
+    });
+    assert.notEqual(linkRes.isError, true);
+
+    // 3. Query global rules via tool search(target="rules") and resource memory://rules
+    const rulesSearch = await client.callTool({
+      name: "search",
+      arguments: { target: "rules", query: "parametrizadas", include_links: true },
+    });
+    const rulesPayload = JSON.parse(String((rulesSearch.content[0] as { text?: string }).text)) as {
+      global_rules: Array<{ rule_key: string; links?: Array<{ relation: string; direction: string }> }>;
+    };
+    assert.equal(rulesPayload.global_rules.length, 1);
+    assert.equal(rulesPayload.global_rules[0]?.rule_key, "no-raw-sql-concat");
+    assert.equal(rulesPayload.global_rules[0]?.links?.[0]?.relation, "enforced_by");
+    assert.equal(rulesPayload.global_rules[0]?.links?.[0]?.direction, "incoming");
+
+    const rulesResource = await client.readResource({ uri: "memory://rules" });
+    assert.ok(String((rulesResource.contents[0] as { text?: string }).text).includes("no-raw-sql-concat"));
+
+    // 4. Search code_knowledge with include_links=true returns outgoing edge to global_rule
+    const kbSearch = await client.callTool({
+      name: "search",
+      arguments: { target: "code_knowledge", query: "prepare", include_links: true },
+    });
+    const kbPayload = JSON.parse(String((kbSearch.content[0] as { text?: string }).text)) as {
+      hits: Array<{ links?: Array<{ target_id: string; target_table: string }> }>;
+    };
+    assert.equal(kbPayload.hits[0]?.links?.[0]?.target_id, ruleId);
+    assert.equal(kbPayload.hits[0]?.links?.[0]?.target_table, "global_rules");
+
+    // 5. Toggle and delete global rule cleanly
+    const toggleRes = await client.callTool({
+      name: "execute",
+      arguments: {
+        ops: [
+          { op: "rule.toggle", rule_key: "no-raw-sql-concat", enabled: false },
+          { op: "rule.delete", rule_key: "no-raw-sql-concat" },
+        ],
+      },
+    });
+    assert.notEqual(toggleRes.isError, true);
   } finally {
     await client.close();
   }

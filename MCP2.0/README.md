@@ -100,10 +100,12 @@ El servidor expone únicamente **2 Tools** (y soporte estándar de **Resources**
 | Primitiva | Nombre | Propósito |
 | :--- | :--- | :--- |
 | **RPC (MCP 2.0)** | `server/discover` | Anuncia versión (`2026-07-28` + fallback *legacy*), capacidades y `ttlMs` |
-| **Tool** | `search` | Busca memoria, conocimiento de código, plantillas, proyectos o capacidades (`readOnlyHint`) |
-| **Tool** | `execute` | Ejecuta un lote de operaciones sobre archivos (`.md`/`.yaml`/`.json`), memoria o bootstrap |
-| **Resource** | `memory://index` | Índice compacto de proyectos, decisiones activas y conteo de conocimiento |
-| **Resource** | `memory://project/{project_id}` | Lista y expone el contexto/preferencias de cada proyecto guardado |
+| **Tool** | `search` | Busca memoria, conocimiento, reglas globales (`rules`), esquema (`schema`), política (`policy`), plantillas o proyectos (`readOnlyHint`) |
+| **Tool** | `execute` | Ejecuta un lote de operaciones sobre archivos (`.md`/`.mdc`/`.yaml`/`.json`), memoria, reglas globales o bootstrap |
+| **Resource** | `memory://index` | Índice compacto de proyectos, decisiones activas, reglas globales y conocimiento top |
+| **Resource** | `memory://rules` | Reglas globales activas independientes de cualquier proyecto |
+| **Resource** | `memory://schema` | Esquema completo de tablas SQLite, relaciones `knowledge_links`, `kinds` y presets por harness |
+| **Resource** | `memory://project/{project_id}` | Lista y expone el contexto, enlaces y preferencias de cada proyecto guardado |
 | **Resource** | `templates://catalog` | Lista de plantillas disponibles para `.md`, `.yaml`, `.json` |
 | **Prompts** | `context`, `setup`, `save`, `doc` | Atajos `/` en Claude Code, VS Code Copilot y Claude Desktop |
 | **Skill** | `skill://mcp2-core/SKILL.md` | Guía compacta de uso (*progressive disclosure*) para el agente |
@@ -291,18 +293,18 @@ Permite enviar **una operación o un lote (*batch*) de operaciones** en una sola
 
 ---
 
-## 5. Sistema 1: Generación y edición de `.md`, `.yaml`, `.json` (Ahorro de tokens)
+## 5. Sistema 1: Salida Exclusiva YAML y Markdown (`.yaml`, `.yml`, `.md`)
 
-El motor documental es **100% determinista** y soporta **dos modos combinables** según el archivo:
+El motor documental genera **únicamente `.yaml`, `.yml` y `.md` en disco**. Los archivos `.md` se conservan como Markdown (más compactos para documentación narrativa, especificaciones y tablas) y los `.yaml`/`.yml` como YAML (ideales para configuraciones, plantillas y parches AST incrementales); si llegan entradas `.json` o `.mdc` (fuera de `blocked_paths`), se convierten automáticamente a `.yaml` devolviendo `converted_from`:
 
-| Modo | Cuándo usarlo | Cómo ahorra tokens |
+| Modo | Cuándo usarlo | Cómo funciona |
 | :--- | :--- | :--- |
-| **1. Plantillas (`doc.create` / `memory.export_docs`)** | `README.md`, `ADR`, `SKILL.md`, `AGENTS.md`, `github-workflow.yml`, `docker-compose.yml` | El agente pasa 4–8 variables en JSON; **Eta** renderiza todo el formato sin gastar *output tokens*. |
-| **2. Parcheo quirúrgico (`yaml.patch`, `md.section`, `json.patch`)** | Actualizar claves YAML/JSON o insertar/editar una sección Markdown | Usa AST/parsers (`yaml` v2 para no destruir comentarios YAML; parser de encabezados para `.md` que ignora bloques de código). El agente **no lee ni reescribe el archivo completo**. |
+| **1. Plantillas o contenido (`doc.create` / `memory.export_docs`)** | `adr`, `readme`, `agents`, `skill`, `cursor-rule`, `github-workflow`, `compose` o contenido `.md`/`.yaml`/`.json` | Genera `.yaml`/`.yml` o `.md` en disco según la ruta (`.json`/`.mdc` $\rightarrow$ `.yaml`; `.markdown` $\rightarrow$ `.md`). |
+| **2. Parcheo incremental (`md.section`, `yaml.patch`, `json.patch`)** | Actualizar secciones o claves concretas | En `.md` actualiza solo la sección Markdown indicada; en `.yaml`/`.yml` usa AST `yaml` v2 preservando comentarios. |
 
 ### Seguridad de archivos
 - **Sandboxing de rutas:** Todas las operaciones validan que `path` resuelva dentro del *workspace* activo (bloqueando *path traversal* `../`).
-- **Validación previa:** Los `.yaml` y `.json` se validan sintácticamente (y contra JSON Schema si se especifica) antes de sobrescribir el disco; si falla, se aborta sin corromper el archivo.
+- **Validación previa:** Los `.yaml`/`.yml` se validan sintácticamente (y contra JSON Schema si se especifica) antes de sobrescribir el disco; si falla, se aborta sin corromper el archivo.
 - **Modo `dry_run`:** Permite previsualizar el diff resumido antes de escribir si el usuario lo exige.
 
 ---
@@ -406,7 +408,7 @@ CREATE TABLE code_knowledge (
     updated_at TEXT NOT NULL
 );
 
--- 4. Grafo ligero de relaciones (decisiones <-> errores <-> archivos)
+-- 4. Grafo ligero de relaciones (decisiones <-> errores <-> reglas globales)
 CREATE TABLE knowledge_links (
     from_id TEXT NOT NULL,
     to_id TEXT NOT NULL,
@@ -415,6 +417,43 @@ CREATE TABLE knowledge_links (
     )),
     created_at TEXT NOT NULL,
     PRIMARY KEY (from_id, to_id, relation)
+);
+
+-- 5. Reglas generales independientes de cualquier proyecto
+CREATE TABLE global_rules (
+    id TEXT PRIMARY KEY,              -- ej. "gr_01J..."
+    rule_key TEXT UNIQUE,             -- slug estable para actualizar sin duplicar
+    category TEXT NOT NULL DEFAULT 'general'
+        CHECK (category IN ('general', 'coding', 'docs', 'workflow', 'security', 'harness')),
+    title TEXT NOT NULL,
+    instruction TEXT NOT NULL,
+    applies_to_harnesses_json TEXT NOT NULL DEFAULT '["*"]',
+    applies_to_extensions_json TEXT NOT NULL DEFAULT '["*"]',
+    enforcement TEXT NOT NULL DEFAULT 'guideline'
+        CHECK (enforcement IN ('required', 'guideline', 'prefer')),
+    priority INTEGER NOT NULL DEFAULT 100,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    tags_json TEXT DEFAULT '[]',
+    dedup_hash TEXT UNIQUE,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+-- 6. Preferencias y política de archivos YAML + Markdown por proyecto/harness
+CREATE TABLE workspace_prefs (
+    project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+    workspace_root TEXT NOT NULL,
+    harness_profile TEXT NOT NULL DEFAULT 'generic',
+    docs_dir TEXT NOT NULL DEFAULT 'docs',
+    managed_extensions_json TEXT NOT NULL DEFAULT '[".yaml",".yml",".md"]',
+    blocked_extensions_json TEXT NOT NULL DEFAULT '[]',
+    allowed_paths_json TEXT NOT NULL DEFAULT '[]',
+    blocked_paths_json TEXT NOT NULL DEFAULT '["package.json","package-lock.json","tsconfig.json",".env",".env.*"]',
+    preferred_format TEXT DEFAULT 'yaml+md',
+    auto_capture INTEGER NOT NULL DEFAULT 1,
+    configured INTEGER NOT NULL DEFAULT 0,
+    configured_at TEXT,
+    updated_at TEXT NOT NULL
 );
 
 -- 5. Índices FTS5 (búsqueda léxica BM25 instantánea)
@@ -628,6 +667,6 @@ mcp2-server --transport streamable-http --host 127.0.0.1 --port 8765 --token mi-
 ## 10. Estado de implementación
 
 - [x] **Fase 1 — Esqueleto MCP v2 + `memory_engine`:** `@modelcontextprotocol/server@2.4.0`, `node:sqlite` WAL + triggers FTS5, `knowledge_links` y `search`/`execute`.
-- [x] **Fase 2 — `docs_engine` + `auto_capture`:** `doc.create` (Eta), `yaml.patch` (`yaml` AST preservando comentarios), `md.section`, `json.patch`, validación Ajv y captura pasiva hacia SQLite.
+- [x] **Fase 2 — `docs_engine` + `auto_capture` (YAML + Markdown):** `doc.create` (`.yaml`/`.yml`/`.md`), `md.section` (`.md` nativo o `.yaml` AST), `yaml.patch` (`yaml` AST preservando comentarios), validación Ajv y captura pasiva hacia SQLite.
 - [x] **Fase 3 — Scripts de Embeddings sin LLM:** `scripts/embed_sync.mjs`, `scripts/embed_query.mjs`, proveedor `tfidf` / `@huggingface/transformers` y fusión híbrida RRF *lazy*.
 - [x] **Fase 4 — Conectividad Universal MCP, `MCP Roots`, `Prompts`, npm & E2E:** Soporte multi-cliente (`claude-desktop`, `claude`, `cursor`, `vscode`/`copilot`, `opencode`, `windsurf`, `cline`, `roo`, `antigravity`), schemas compatibles sin `propertyNames`/`nullable`, `annotations`, `MCP roots` + modo global sin workspace (Claude Desktop), `--doctor` / `--print-config`, `/health` + Bearer token en `streamable-http`.

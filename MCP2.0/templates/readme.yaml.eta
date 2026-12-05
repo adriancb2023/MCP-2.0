@@ -1,0 +1,9 @@
+<%= it.yamlDoc({
+  kind: "readme",
+  name: it.name,
+  summary: it.summary,
+  ...(Array.isArray(it.stack) && it.stack.length ? { stack: it.stack } : {}),
+  ...(it.install ? { install: it.install } : {}),
+  ...(it.usage ? { usage: it.usage } : {}),
+  ...(Array.isArray(it.sections) && it.sections.length ? { sections: it.sections } : {}),
+}) %>

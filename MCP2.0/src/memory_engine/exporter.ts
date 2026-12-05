@@ -3,7 +3,8 @@
 import path from "node:path";
 import YAML from "yaml";
 
-import { TemplateEngine } from "../docs_engine/templates.js";
+import { isManagedDocFilePath, TemplateEngine } from "../docs_engine/templates.js";
+import { resolveDocTargetPath, structuredDataToMarkdown } from "../docs_engine/md_to_yaml.js";
 import { atomicWriteText, resolveSafePath } from "../security.js";
 import { formatKbRow } from "./code_kb.js";
 import { Database, type DbRow } from "./db.js";
@@ -24,15 +25,40 @@ export class MemoryExporter {
     dryRun?: boolean;
   }): Record<string, unknown> {
     const dataset = opts.dataset ?? "decisions";
-    const fmt = opts.fmt ?? "md";
+    const resolved = resolveDocTargetPath(opts.path);
+    if (!resolved.outputFormat || !isManagedDocFilePath(resolved.outputPath)) {
+      throw new Error(
+        `YAML+Markdown mode: export path ${JSON.stringify(opts.path)} must be .yaml, .yml, .md, or convertible (.json/.mdc -> .yaml, .markdown -> .md).`
+      );
+    }
+
+    const rawFmt = (opts.fmt ?? resolved.outputFormat).trim().toLowerCase();
+    const fmt =
+      rawFmt === "yml" || rawFmt === "json"
+        ? "yaml"
+        : rawFmt === "markdown"
+          ? "md"
+          : rawFmt;
     if (!["decisions", "pitfalls", "all"].includes(dataset)) {
       throw new Error(`Unsupported export dataset: ${JSON.stringify(dataset)}`);
     }
-    if (!["md", "yaml"].includes(fmt)) {
-      throw new Error(`Unsupported export format: ${JSON.stringify(fmt)}`);
+    if (fmt !== "yaml" && fmt !== "md") {
+      throw new Error(
+        `YAML+Markdown mode: memory.export_docs outputs yaml or md (got ${JSON.stringify(opts.fmt)}).`
+      );
     }
 
-    const target = resolveSafePath(opts.workspaceRoot, opts.path);
+    let outputPath = resolved.outputPath;
+    let convertedFrom = resolved.convertedFrom;
+    let conversion = resolved.conversion;
+    if (opts.fmt && fmt === "md" && resolved.outputFormat === "yaml" && !opts.path.toLowerCase().endsWith(".json")) {
+      const stem = outputPath.slice(0, outputPath.length - path.posix.extname(outputPath).length);
+      outputPath = `${stem}.md`;
+      convertedFrom = opts.path.replace(/\\/g, "/");
+      conversion = "fmt->md";
+    }
+
+    const target = resolveSafePath(opts.workspaceRoot, outputPath);
     const projectId = opts.projectId ?? null;
 
     let memRows: DbRow[] = [];
@@ -78,12 +104,7 @@ export class MemoryExporter {
     const kbItems = kbRows.map((r) => formatKbRow(r, "compact"));
 
     let content: string;
-    if (fmt === "yaml") {
-      const payload: Record<string, unknown> = { project_id: projectId };
-      if (memItems.length > 0) payload.memory = memItems;
-      if (kbItems.length > 0) payload.code_knowledge = kbItems;
-      content = YAML.stringify(payload, { indent: 2 });
-    } else if (dataset === "decisions") {
+    if (dataset === "decisions") {
       content = this.templates.render("decisions-export", {
         project_id: projectId,
         entries: memItems,
@@ -94,15 +115,17 @@ export class MemoryExporter {
         entries: kbItems,
       });
     } else {
-      const partA = this.templates.render("decisions-export", {
-        project_id: projectId,
-        entries: memItems,
-      });
-      const partB = this.templates.render("pitfalls-export", {
-        project_id: projectId,
-        entries: kbItems,
-      });
-      content = `${partA.trimEnd()}\n\n---\n\n${partB}`;
+      const payload: Record<string, unknown> = {
+        kind: "knowledge_export",
+        ...(projectId ? { project_id: projectId } : {}),
+        memory: memItems,
+        code_knowledge: kbItems,
+      };
+      content = YAML.stringify(payload, { indent: 2 });
+    }
+
+    if (fmt === "md" || path.posix.extname(outputPath).toLowerCase() === ".md") {
+      content = structuredDataToMarkdown(YAML.parse(content));
     }
 
     if (!opts.dryRun) {
@@ -114,6 +137,7 @@ export class MemoryExporter {
       op: "memory.export_docs",
       status: opts.dryRun ? "dry_run" : "ok",
       path: relPath,
+      ...(convertedFrom ? { converted_from: convertedFrom, conversion } : {}),
       count: memItems.length + kbItems.length,
       bytes: Buffer.byteLength(content, "utf8"),
     };
