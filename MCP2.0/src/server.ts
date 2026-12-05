@@ -3,6 +3,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/server";
 import type { SkillCatalog } from "@modelcontextprotocol/server/ext/skills";
 import { loadSkills } from "@modelcontextprotocol/server/ext/skills/node";
@@ -13,7 +14,13 @@ import {
   ensureProjectBootstrapped,
   scanWorkspaceStack,
 } from "./bootstrap.js";
-import { loadSettings, type Settings, type SettingsOverrides } from "./config.js";
+import {
+  deriveProjectId,
+  isLikelySystemOrHomeDir,
+  loadSettings,
+  type Settings,
+  type SettingsOverrides,
+} from "./config.js";
 import { patchMarkdownSection } from "./docs_engine/md_patcher.js";
 import { TemplateEngine } from "./docs_engine/templates.js";
 import { patchJsonFile, type PatchChange, patchYamlFile } from "./docs_engine/yaml_patcher.js";
@@ -56,6 +63,33 @@ const HARNESS_SYNC_TARGETS = [
   ".github/copilot-instructions.md",
   "AGENTS.md",
 ];
+
+const WORKSPACE_REQUIRED_OPS = new Set([
+  "doc.create",
+  "yaml.patch",
+  "json.patch",
+  "md.section",
+  "memory.export_docs",
+  "workspace.configure",
+  "workspace.bootstrap",
+]);
+
+/** Wrap optional Zod schemas so generated JSON Schema omits union/null types while accepting null at runtime. */
+const optionalString = () =>
+  z.preprocess((v) => (v === null ? undefined : v), z.string().optional());
+
+const optionalStringArray = () =>
+  z.preprocess((v) => (v === null ? undefined : v), z.array(z.string()).optional());
+
+function uriToExistingDir(rawUri: string): string | null {
+  if (!rawUri.toLowerCase().startsWith("file://")) return null;
+  try {
+    const fsPath = path.resolve(fileURLToPath(rawUri));
+    return fs.existsSync(fsPath) && fs.statSync(fsPath).isDirectory() ? fsPath : null;
+  } catch {
+    return null;
+  }
+}
 
 export interface MCP2Context {
   settings: Settings;
@@ -153,8 +187,8 @@ function maybeAutoCapture(
 function runOp(
   ctx: MCP2Context,
   item: Record<string, unknown>,
-  wsRoot: string,
-  pid: string,
+  wsRoot: string | null,
+  pid: string | null,
   prefs: Record<string, unknown>,
   extraTemplateDirs: string[],
   dryRun: boolean
@@ -163,12 +197,23 @@ function runOp(
   const docsDir = String(prefs.docs_dir ?? "docs");
   const autoCaptureEnabled = Boolean(prefs.auto_capture ?? true);
 
+  if (WORKSPACE_REQUIRED_OPS.has(opName) && !wsRoot) {
+    if (opName === "workspace.bootstrap" && String(item.scope ?? "project") === "global") {
+      // Global client setup (e.g. Claude Desktop, ~/.cursor/mcp.json) does not need an open repo.
+    } else {
+      throw new Error(
+        `Operation ${JSON.stringify(opName)} requires an active workspace directory. ` +
+          "Pass `workspace_root` in execute(), open a folder in your IDE (MCP roots), or set MCP2_DEFAULT_WORKSPACE."
+      );
+    }
+  }
+
   switch (opName) {
     case "doc.create": {
       const template = String(item.template ?? "");
       const variables = (item.vars as Record<string, unknown>) ?? {};
       const res = ctx.templates.createFile({
-        workspaceRoot: wsRoot,
+        workspaceRoot: wsRoot!,
         path: resolveDocPath(String(item.path ?? ""), docsDir),
         template,
         vars: variables,
@@ -179,8 +224,8 @@ function runOp(
       return maybeAutoCapture(
         ctx,
         item,
-        wsRoot,
-        pid,
+        wsRoot!,
+        pid ?? deriveProjectId(wsRoot!),
         dryRun,
         autoCaptureEnabled,
         res,
@@ -190,31 +235,47 @@ function runOp(
 
     case "yaml.patch": {
       const res = patchYamlFile({
-        workspaceRoot: wsRoot,
+        workspaceRoot: wsRoot!,
         path: resolveDocPath(String(item.path ?? ""), docsDir),
         changes: (item.changes as PatchChange[]) ?? [],
         createIfMissing: item.create_if_missing !== false,
         validateSchema: (item.validate_schema as string | undefined) ?? null,
         dryRun,
       });
-      return maybeAutoCapture(ctx, item, wsRoot, pid, dryRun, autoCaptureEnabled, res);
+      return maybeAutoCapture(
+        ctx,
+        item,
+        wsRoot!,
+        pid ?? deriveProjectId(wsRoot!),
+        dryRun,
+        autoCaptureEnabled,
+        res
+      );
     }
 
     case "json.patch": {
       const res = patchJsonFile({
-        workspaceRoot: wsRoot,
+        workspaceRoot: wsRoot!,
         path: resolveDocPath(String(item.path ?? ""), docsDir),
         changes: (item.changes as PatchChange[]) ?? [],
         createIfMissing: item.create_if_missing !== false,
         validateSchema: (item.validate_schema as string | undefined) ?? null,
         dryRun,
       });
-      return maybeAutoCapture(ctx, item, wsRoot, pid, dryRun, autoCaptureEnabled, res);
+      return maybeAutoCapture(
+        ctx,
+        item,
+        wsRoot!,
+        pid ?? deriveProjectId(wsRoot!),
+        dryRun,
+        autoCaptureEnabled,
+        res
+      );
     }
 
     case "md.section": {
       const res = patchMarkdownSection({
-        workspaceRoot: wsRoot,
+        workspaceRoot: wsRoot!,
         path: resolveDocPath(String(item.path ?? ""), docsDir),
         section: String(item.section ?? ""),
         content: String(item.content ?? ""),
@@ -223,7 +284,15 @@ function runOp(
         createIfMissing: item.create_if_missing !== false,
         dryRun,
       });
-      return maybeAutoCapture(ctx, item, wsRoot, pid, dryRun, autoCaptureEnabled, res);
+      return maybeAutoCapture(
+        ctx,
+        item,
+        wsRoot!,
+        pid ?? deriveProjectId(wsRoot!),
+        dryRun,
+        autoCaptureEnabled,
+        res
+      );
     }
 
     case "memory.upsert": {
@@ -232,7 +301,7 @@ function runOp(
       }
       const scope = item.scope;
       const resolvedPid =
-        scope === "global" ? null : ((item.project_id as string | undefined) ?? pid);
+        scope === "global" ? null : ((item.project_id as string | undefined) ?? pid ?? null);
       const res = ctx.memory.upsert({
         projectId: resolvedPid,
         kind: String(item.kind ?? ""),
@@ -243,7 +312,7 @@ function runOp(
         supersedesId: (item.supersedes_id as string | undefined) ?? null,
         tags: (item.tags as string[] | undefined) ?? null,
         sourceFiles: (item.source_files as string[] | undefined) ?? null,
-        projectRoot: resolvedPid ? wsRoot : null,
+        projectRoot: resolvedPid && wsRoot ? wsRoot : null,
       });
       return { op: "memory.upsert", status: "ok", ...res };
     }
@@ -252,12 +321,13 @@ function runOp(
       if (dryRun) {
         return { op: "memory.supersede", status: "dry_run", old_id: item.old_id };
       }
+      const explicitPid = item.project_id as string | undefined;
       const res = ctx.memory.supersede({
         oldId: String(item.old_id ?? ""),
         title: String(item.title ?? ""),
         summary: String(item.summary ?? ""),
         kind: (item.kind as string | undefined) ?? null,
-        projectId: (item.project_id as string | undefined) ?? pid,
+        projectId: explicitPid !== undefined ? explicitPid : pid ?? undefined,
         details: (item.details as string | undefined) ?? null,
         tags: (item.tags as string[] | undefined) ?? null,
         sourceFiles: (item.source_files as string[] | undefined) ?? null,
@@ -286,7 +356,7 @@ function runOp(
         title: String(item.title ?? ""),
         solution: String(item.solution ?? ""),
         scope: String(item.scope ?? "global"),
-        originProjectId: (item.origin_project_id as string | undefined) ?? pid,
+        originProjectId: (item.origin_project_id as string | undefined) ?? pid ?? null,
         language: (item.language as string | undefined) ?? null,
         framework: (item.framework as string | undefined) ?? null,
         severity: String(item.severity ?? "medium"),
@@ -310,7 +380,7 @@ function runOp(
 
     case "memory.export_docs":
       return ctx.exporter.exportDocs({
-        workspaceRoot: wsRoot,
+        workspaceRoot: wsRoot!,
         path: String(item.path ?? ""),
         dataset: String(item.dataset ?? "decisions"),
         projectId: item.project_id === undefined ? pid : (item.project_id as string | null),
@@ -322,9 +392,10 @@ function runOp(
       if (dryRun) {
         return { op: "workspace.configure", status: "dry_run", project_id: pid };
       }
+      const targetPid = String(item.project_id ?? pid ?? deriveProjectId(wsRoot!));
       const updatedPrefs = ctx.db.upsertWorkspacePrefs({
-        projectId: String(item.project_id ?? pid),
-        workspaceRoot: wsRoot,
+        projectId: targetPid,
+        workspaceRoot: wsRoot!,
         harnessProfile: item.harness_profile as string | undefined,
         docsDir: item.docs_dir as string | undefined,
         managedExtensions: Array.isArray(item.managed_extensions)
@@ -341,10 +412,12 @@ function runOp(
       return bootstrapWorkspace({
         db: ctx.db,
         memory: ctx.memory,
-        workspaceRoot: wsRoot,
+        workspaceRoot: wsRoot ?? ctx.settings.defaultWorkspace,
         serverPackageRoot: ctx.settings.packageRoot,
-        projectId: (item.project_id as string | undefined) ?? pid,
+        projectId: (item.project_id as string | undefined) ?? pid ?? undefined,
         harness: String(item.harness ?? "auto"),
+        scope: (item.scope as "project" | "global" | undefined) ?? "project",
+        portable: typeof item.portable === "boolean" ? item.portable : undefined,
         npxPackage: (item.npx_package as string | undefined) ?? ctx.settings.npxPackage,
         dryRun,
       });
@@ -392,7 +465,11 @@ function runReindexOp(
   if (item.force) args.push("--force");
 
   if (item.wait) {
-    const proc = spawnSync(process.execPath, args, { encoding: "utf8", timeout: 120_000 });
+    const proc = spawnSync(process.execPath, args, {
+      encoding: "utf8",
+      timeout: 120_000,
+      windowsHide: true,
+    });
     if (proc.status !== 0) {
       throw new Error(`Embedding sync failed: ${proc.stderr || proc.stdout}`);
     }
@@ -402,7 +479,11 @@ function runReindexOp(
     return { op: "knowledge.reindex_embeddings", status: "ok", ...stats };
   }
 
-  const child = spawn(process.execPath, args, { detached: true, stdio: "ignore" });
+  const child = spawn(process.execPath, args, {
+    detached: true,
+    stdio: "ignore",
+    windowsHide: true,
+  });
   child.unref();
   return {
     op: "knowledge.reindex_embeddings",
@@ -425,10 +506,13 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
       capabilities: {
         tools: {},
         resources: {},
+        prompts: {},
       },
       instructions:
-        "Usa `search` antes de diagnosticar errores o crear docs desde cero. " +
-        "Usa `execute` para crear/parchear .md/.yaml/.json y registrar decisiones o errores.",
+        "Use `search` before debugging errors, scanning configs, or authoring docs from scratch. " +
+        "Use `execute` (batch `ops[]`) to create/patch .md/.yaml/.json files via templates/AST patches " +
+        "and persist verified fixes or decisions (`memory.upsert`, `knowledge.record`). " +
+        "Pass `workspace_root` if your client does not expose MCP roots.",
     }
   );
 
@@ -436,23 +520,125 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
     ctx.skillsCatalog.attach(server);
   }
 
+  let cachedRoots: string[] | null = null;
+  try {
+    server.server.setNotificationHandler("notifications/roots/list_changed", async () => {
+      cachedRoots = null;
+    });
+  } catch {
+    // Ignore on transports/protocol eras that disallow notification handlers.
+  }
+
+  const getClientRoots = async (): Promise<string[]> => {
+    if (cachedRoots !== null) return cachedRoots;
+    const caps = server.server.getClientCapabilities();
+    if (!caps?.roots) {
+      cachedRoots = [];
+      return cachedRoots;
+    }
+    try {
+      const res = await server.server.listRoots(undefined, {
+        signal: AbortSignal.timeout(1500),
+      });
+      const dirs: string[] = [];
+      for (const r of res?.roots ?? []) {
+        const dir = uriToExistingDir(String(r.uri ?? ""));
+        if (dir && !dirs.includes(dir)) dirs.push(dir);
+      }
+      cachedRoots = dirs;
+      return dirs;
+    } catch {
+      cachedRoots = [];
+      return [];
+    }
+  };
+
+  const resolveSessionWorkspace = async (opts: {
+    explicitWorkspaceRoot?: string | null;
+    projectIdHint?: string | null;
+  }): Promise<{ workspaceRoot: string | null; source: string; roots: string[] }> => {
+    const roots = await getClientRoots();
+
+    if (opts.explicitWorkspaceRoot && opts.explicitWorkspaceRoot.trim()) {
+      return {
+        workspaceRoot: path.resolve(opts.explicitWorkspaceRoot.trim()),
+        source: "arg",
+        roots,
+      };
+    }
+
+    if (ctx.settings.hasExplicitWorkspace) {
+      return {
+        workspaceRoot: ctx.settings.defaultWorkspace,
+        source: "env",
+        roots,
+      };
+    }
+
+    if (roots.length > 0) {
+      let chosen = roots[0]!;
+      if (opts.projectIdHint) {
+        const matched = roots.find((r) => deriveProjectId(r) === opts.projectIdHint);
+        if (matched) {
+          chosen = matched;
+        } else {
+          const dbProj = ctx.db.conn
+            .prepare("SELECT root_path FROM projects WHERE id = ?")
+            .get(opts.projectIdHint) as { root_path: string | null } | undefined;
+          if (dbProj?.root_path) {
+            const normDb = path.resolve(dbProj.root_path).toLowerCase();
+            const rootMatch = roots.find((r) => path.resolve(r).toLowerCase() === normDb);
+            if (rootMatch) chosen = rootMatch;
+          }
+        }
+      }
+      return { workspaceRoot: chosen, source: "mcp_roots", roots };
+    }
+
+    if (opts.projectIdHint) {
+      const dbProj = ctx.db.conn
+        .prepare("SELECT root_path FROM projects WHERE id = ?")
+        .get(opts.projectIdHint) as { root_path: string | null } | undefined;
+      if (
+        dbProj?.root_path &&
+        fs.existsSync(dbProj.root_path) &&
+        !isLikelySystemOrHomeDir(dbProj.root_path)
+      ) {
+        return { workspaceRoot: path.resolve(dbProj.root_path), source: "db_project", roots };
+      }
+    }
+
+    if (!isLikelySystemOrHomeDir(ctx.settings.defaultWorkspace)) {
+      return { workspaceRoot: ctx.settings.defaultWorkspace, source: "cwd", roots };
+    }
+
+    return { workspaceRoot: null, source: "unbound", roots };
+  };
+
   server.registerTool(
     "search",
     {
       title: "Search Memory & Knowledge",
       description:
-        "Consulta compacta sobre memoria de proyecto/negocio/arquitectura, " +
-        "base de conocimiento de código cross-project, plantillas o capacidades.",
+        "Compact query across project/business/architecture memory, cross-project code knowledge, " +
+        "templates, known projects, or execute capabilities.",
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
       inputSchema: z.object({
         target: z
-          .enum(["memory", "code_knowledge", "all", "capabilities", "templates"])
+          .enum(["memory", "code_knowledge", "all", "capabilities", "templates", "projects"])
           .default("all"),
         query: z.string().default(""),
-        project_id: z.string().nullable().optional(),
-        kinds: z.array(z.string()).nullable().optional(),
-        language: z.string().nullable().optional(),
-        framework: z.string().nullable().optional(),
-        tags: z.array(z.string()).nullable().optional(),
+        project_id: optionalString(),
+        workspace_root: optionalString(),
+        kinds: optionalStringArray(),
+        language: optionalString(),
+        framework: optionalString(),
+        tags: optionalStringArray(),
         scope: z.enum(["all", "global", "project"]).default("all"),
         status: z.enum(["active", "all"]).default("active"),
         mode: z.enum(["auto", "fts", "hybrid", "semantic"]).default("auto"),
@@ -461,17 +647,25 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
       }),
     },
     async (args) => {
-      const boot = ensureProjectBootstrapped(
-        ctx.db,
-        ctx.memory,
-        ctx.settings.defaultWorkspace,
-        args.project_id ?? null
-      );
-      const scan = scanWorkspaceStack(ctx.settings.defaultWorkspace);
+      const wsRes = await resolveSessionWorkspace({
+        explicitWorkspaceRoot: args.workspace_root ?? null,
+        projectIdHint: args.project_id ?? null,
+      });
+
+      const boot = wsRes.workspaceRoot
+        ? ensureProjectBootstrapped(
+            ctx.db,
+            ctx.memory,
+            wsRes.workspaceRoot,
+            args.project_id ?? null
+          )
+        : null;
+      const scan = wsRes.workspaceRoot ? scanWorkspaceStack(wsRes.workspaceRoot) : null;
+
       let payload: Record<string, unknown>;
       if (args.target === "templates") {
         const q = args.query.trim().toLowerCase();
-        let items = ctx.templates.catalog(scan.template_dirs);
+        let items = ctx.templates.catalog(scan?.template_dirs ?? []);
         if (q) {
           items = items.filter(
             (t) =>
@@ -491,11 +685,30 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
           );
         }
         payload = { capabilities: items };
+      } else if (args.target === "projects") {
+        const idx = ctx.memory.getIndex();
+        const q = args.query.trim().toLowerCase();
+        let projects = (idx.projects as Array<Record<string, unknown>>) ?? [];
+        if (q) {
+          projects = projects.filter(
+            (p) =>
+              String(p.id ?? "").toLowerCase().includes(q) ||
+              String(p.name ?? "").toLowerCase().includes(q) ||
+              String(p.root_path ?? "").toLowerCase().includes(q)
+          );
+        }
+        payload = {
+          projects: projects.slice(0, Math.max(1, Math.min(args.limit, 25))),
+          active_workspace: wsRes.workspaceRoot,
+          workspace_source: wsRes.source,
+        };
       } else {
+        const effectiveSearchPid =
+          args.project_id ?? (args.scope === "project" ? boot?.projectId ?? null : null);
         payload = ctx.searchEngine.search({
           target: args.target,
           query: args.query,
-          projectId: args.project_id ?? null,
+          projectId: effectiveSearchPid,
           kinds: args.kinds ?? null,
           language: args.language ?? null,
           framework: args.framework ?? null,
@@ -508,8 +721,22 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
         });
       }
 
-      if (boot.onboarding) {
+      if (boot?.projectId) {
+        payload.active_project_id = boot.projectId;
+        payload.workspace_source = wsRes.source;
+      }
+
+      if (boot?.onboarding) {
         payload.onboarding = boot.onboarding;
+      } else if (!wsRes.workspaceRoot && args.target !== "projects") {
+        const idx = ctx.memory.getIndex();
+        const known = ((idx.projects as Array<Record<string, unknown>>) ?? [])
+          .slice(0, 8)
+          .map((p) => ({ id: p.id, name: p.name }));
+        payload.workspace_status = "unbound";
+        if (known.length > 0) payload.known_projects = known;
+        payload.workspace_hint =
+          "No project folder open (no MCP roots / non-project cwd). Pass `workspace_root` or `project_id` to target a project.";
       }
 
       return {
@@ -523,11 +750,30 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
     {
       title: "Execute Batch Operations",
       description:
-        "Ejecuta un lote de operaciones sobre archivos (.md, .yaml, .json), " +
-        "memoria, base de conocimiento de código, bootstrap por harness o reindexado.",
+        "Execute batched operations on files (.md, .yaml, .json), project memory, " +
+        "code knowledge base, harness config (`workspace.bootstrap`), or embeddings reindex. " +
+        "Call search(target='capabilities') for full op schemas.",
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
       inputSchema: z.object({
-        ops: z.array(z.record(z.string(), z.unknown())).min(1),
-        workspace_root: z.string().nullable().optional(),
+        ops: z
+          .array(
+            z.looseObject({
+              op: z
+                .string()
+                .describe(
+                  "doc.create | yaml.patch | md.section | json.patch | memory.upsert | " +
+                    "memory.supersede | memory.link | knowledge.record | knowledge.bump | " +
+                    "memory.export_docs | workspace.configure | workspace.bootstrap | knowledge.reindex_embeddings"
+                ),
+            })
+          )
+          .min(1),
+        workspace_root: optionalString(),
         dry_run: z.boolean().default(false),
       }),
     },
@@ -538,17 +784,26 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
         );
       }
 
-      const wsRoot = args.workspace_root
-        ? path.resolve(args.workspace_root)
-        : ctx.settings.defaultWorkspace;
+      const firstProjectHint =
+        args.ops
+          .map((item) => item.project_id)
+          .find((v): v is string => typeof v === "string" && v.trim().length > 0) ?? null;
+
+      const wsRes = await resolveSessionWorkspace({
+        explicitWorkspaceRoot: args.workspace_root ?? null,
+        projectIdHint: firstProjectHint,
+      });
+      const wsRoot = wsRes.workspaceRoot;
       const dryRun = Boolean(args.dry_run);
-      const { projectId, seededEntries, prefs: initialPrefs, onboarding } = ensureProjectBootstrapped(
-        ctx.db,
-        ctx.memory,
-        wsRoot
-      );
-      let prefs = initialPrefs;
-      const scan = scanWorkspaceStack(wsRoot);
+
+      const boot = wsRoot
+        ? ensureProjectBootstrapped(ctx.db, ctx.memory, wsRoot, firstProjectHint)
+        : null;
+      const projectId = boot?.projectId ?? firstProjectHint ?? null;
+      const seededEntries = boot?.seededEntries ?? [];
+      let prefs: Record<string, unknown> = boot?.prefs ?? {};
+      const onboarding = boot?.onboarding ?? null;
+      const scan = wsRoot ? scanWorkspaceStack(wsRoot) : null;
 
       const results: Array<Record<string, unknown>> = [];
       let shouldSyncHarness = false;
@@ -556,7 +811,15 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
 
       for (const item of args.ops) {
         const opName = String(item.op ?? "").trim();
-        const res = runOp(ctx, item, wsRoot, projectId, prefs, scan.template_dirs, dryRun);
+        const res = runOp(
+          ctx,
+          item,
+          wsRoot,
+          projectId,
+          prefs,
+          scan?.template_dirs ?? [],
+          dryRun
+        );
         if (["memory.upsert", "memory.supersede", "knowledge.record"].includes(opName)) {
           shouldSyncHarness = true;
         }
@@ -569,7 +832,7 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
         results.push(res);
       }
 
-      if (shouldSyncHarness && ctx.settings.autoSyncHarnessDocs && !dryRun) {
+      if (shouldSyncHarness && ctx.settings.autoSyncHarnessDocs && !dryRun && wsRoot && projectId) {
         for (const rel of HARNESS_SYNC_TARGETS) {
           if (fs.existsSync(path.join(wsRoot, rel))) {
             ctx.autoCapture.syncHarnessMemoryBlock({
@@ -583,6 +846,7 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
 
       const payload: Record<string, unknown> = {
         project_id: projectId,
+        workspace_source: wsRes.source,
         results,
       };
       if (seededEntries.length > 0) {
@@ -602,7 +866,7 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
     "memory-index",
     "memory://index",
     {
-      description: "Índice compacto de proyectos, decisiones activas y conocimiento top.",
+      description: "Compact index of projects, active decisions, and top reusable knowledge.",
       mimeType: "application/json",
     },
     async (uri) => ({
@@ -618,13 +882,27 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
 
   server.registerResource(
     "memory-project",
-    new ResourceTemplate("memory://project/{project_id}", { list: undefined }),
+    new ResourceTemplate("memory://project/{project_id}", {
+      list: async () => {
+        const rows = ctx.db.conn
+          .prepare("SELECT id, name FROM projects ORDER BY updated_at DESC LIMIT 25")
+          .all() as Array<{ id: string; name: string }>;
+        return {
+          resources: rows.map((r) => ({
+            uri: `memory://project/${encodeURIComponent(r.id)}`,
+            name: `Memory: ${r.name} (${r.id})`,
+            description: `Active context, decisions, and workspace prefs for ${r.name}`,
+            mimeType: "application/json",
+          })),
+        };
+      },
+    }),
     {
-      description: "Contexto y decisiones activas de un proyecto específico.",
+      description: "Active context, decisions, and workspace preferences for a specific project.",
       mimeType: "application/json",
     },
     async (uri, variables) => {
-      const pid = String(variables.project_id ?? "");
+      const pid = decodeURIComponent(String(variables.project_id ?? ""));
       const summary = ctx.memory.getProjectSummary(pid);
       const prefs = ctx.db.getWorkspacePrefs(pid);
       return {
@@ -643,7 +921,7 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
     "templates-catalog",
     "templates://catalog",
     {
-      description: "Catálogo de plantillas disponibles para .md, .yaml y .json.",
+      description: "Available Eta templates for .md, .yaml, and .json document generation.",
       mimeType: "application/json",
     },
     async (uri) => ({
@@ -652,6 +930,114 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
           uri: uri.href,
           mimeType: "application/json",
           text: JSON.stringify({ templates: ctx.templates.catalog() }),
+        },
+      ],
+    })
+  );
+
+  server.registerPrompt(
+    "context",
+    {
+      title: "Load Project & Error Context",
+      description: "Load active project decisions, stack, and relevant code knowledge via mcp2-core.",
+      argsSchema: {
+        topic: z.string().optional(),
+        project_id: z.string().optional(),
+      },
+    },
+    async ({ topic, project_id }) => ({
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text:
+              `Usa mcp2-core:search para cargar el contexto activo` +
+              (project_id ? ` del proyecto "${project_id}"` : "") +
+              (topic ? ` sobre "${topic}"` : "") +
+              ` (target="all", detail_level="compact", limit=6) antes de proponer cambios o investigar archivos.`,
+          },
+        },
+      ],
+    })
+  );
+
+  server.registerPrompt(
+    "setup",
+    {
+      title: "Configure Workspace Preferences",
+      description: "Run onboarding on the active repository and persist docs/extensions/auto-capture prefs.",
+      argsSchema: {
+        workspace_root: z.string().optional(),
+      },
+    },
+    async ({ workspace_root }) => ({
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text:
+              `Ejecuta mcp2-core:search(target="templates"` +
+              (workspace_root ? `, workspace_root=${JSON.stringify(workspace_root)}` : "") +
+              `). Si devuelve onboarding.needs_setup=true, pregúntame dónde guardar los docs, ` +
+              `qué extensiones delegar y si activar auto_capture, y guarda las preferencias con ` +
+              `mcp2-core:execute(ops=[{"op":"workspace.configure", ...}]).`,
+          },
+        },
+      ],
+    })
+  );
+
+  server.registerPrompt(
+    "save",
+    {
+      title: "Save Decision or Error Fix",
+      description: "Persist a business/architecture decision or verified bugfix into shared SQLite memory.",
+      argsSchema: {
+        summary: z.string(),
+        kind: z.string().optional(),
+      },
+    },
+    async ({ summary, kind }) => ({
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text:
+              `Guarda esto en la memoria persistente usando mcp2-core:execute: ` +
+              `${kind ? `[kind=${kind}] ` : ""}"${summary}". Usa memory.upsert o knowledge.record ` +
+              `con tags bilingües (ES/EN).`,
+          },
+        },
+      ],
+    })
+  );
+
+  server.registerPrompt(
+    "doc",
+    {
+      title: "Create or Patch Doc via MCP",
+      description: "Generate or partially update .md, .yaml, or .json files via templates/AST patches.",
+      argsSchema: {
+        goal: z.string(),
+        path: z.string().optional(),
+      },
+    },
+    async ({ goal, path: docPath }) => ({
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text:
+              `Consulta primero mcp2-core:search(target="templates") y luego usa mcp2-core:execute ` +
+              `(doc.create, md.section, yaml.patch o json.patch) en lugar de escribir el archivo completo ` +
+              `para: "${goal}"` +
+              (docPath ? ` (ruta sugerida: "${docPath}")` : "") +
+              `.`,
+          },
         },
       ],
     })

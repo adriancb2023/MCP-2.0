@@ -1,16 +1,251 @@
-/** Harness-specific configuration, rule, and pure-Node hook generators. */
+/**
+ * Universal MCP client & harness adapters, JSONC-safe config merging,
+ * copy-paste snippet generator, and environment diagnostics (`--doctor`).
+ */
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 import { atomicWriteText, resolveSafePath } from "./security.js";
 
-export const SUPPORTED_HARNESSES = ["claude", "cursor", "vscode", "antigravity"] as const;
+export const PROJECT_DEFAULT_HARNESSES = ["claude", "cursor", "vscode", "antigravity"] as const;
+export const SUPPORTED_HARNESSES = [
+  "claude",
+  "claude-desktop",
+  "cursor",
+  "vscode",
+  "copilot",
+  "opencode",
+  "windsurf",
+  "cline",
+  "roo",
+  "antigravity",
+] as const;
+
 export const RULES_BLOCK_START = "<!-- mcp2:rules:start -->";
 export const RULES_BLOCK_END = "<!-- mcp2:rules:end -->";
 
+export type InstallScope = "project" | "global";
+
+export interface PlatformPathsEnv {
+  homeDir?: string;
+  appDataDir?: string;
+  xdgConfigHome?: string;
+  platform?: NodeJS.Platform;
+}
+
+export interface HarnessCtx {
+  workspaceRoot: string;
+  serverPackageRoot: string;
+  dbPath: string;
+  projectId: string;
+  scope: InstallScope;
+  portable: boolean;
+  npxPackage?: string | null;
+  dryRun: boolean;
+  platformEnv: PlatformPathsEnv;
+}
+
 function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Strip `//` line comments, block comments, and trailing commas outside JSON string literals
+ * so `.vscode/mcp.json` or `opencode.jsonc` files can be safely parsed and merged.
+ */
+export function parseJsonc(raw: string): Record<string, unknown> {
+  const trimmed = raw.trim();
+  if (!trimmed) return {};
+
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  let i = 0;
+
+  while (i < trimmed.length) {
+    const ch = trimmed[i]!;
+    const next = trimmed[i + 1];
+
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      i += 1;
+      continue;
+    }
+
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < trimmed.length && trimmed[i] !== "\n") i += 1;
+      continue;
+    }
+
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < trimmed.length && !(trimmed[i] === "*" && trimmed[i + 1] === "/")) {
+        i += 1;
+      }
+      i += 2;
+      continue;
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  // Remove trailing commas before `}` or `]` outside strings.
+  let cleaned = "";
+  inString = false;
+  escaped = false;
+  for (let j = 0; j < out.length; j += 1) {
+    const ch = out[j]!;
+    if (inString) {
+      cleaned += ch;
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      cleaned += ch;
+      continue;
+    }
+    if (ch === ",") {
+      let k = j + 1;
+      while (k < out.length && /\s/.test(out[k]!)) k += 1;
+      if (out[k] === "}" || out[k] === "]") continue;
+    }
+    cleaned += ch;
+  }
+
+  const parsed: unknown = JSON.parse(cleaned);
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    return parsed as Record<string, unknown>;
+  }
+  throw new Error("Expected JSON object at root of MCP config file.");
+}
+
+function resolvePlatformPaths(env: PlatformPathsEnv = {}): {
+  platform: NodeJS.Platform;
+  homeDir: string;
+  appDataDir: string;
+  xdgConfigHome: string;
+} {
+  const platform = env.platform ?? process.platform;
+  const homeDir = path.resolve(env.homeDir ?? os.homedir());
+  const appDataDir = path.resolve(
+    env.appDataDir ??
+      process.env.APPDATA ??
+      (platform === "win32"
+        ? path.join(homeDir, "AppData", "Roaming")
+        : platform === "darwin"
+          ? path.join(homeDir, "Library", "Application Support")
+          : path.join(homeDir, ".config"))
+  );
+  const xdgConfigHome = path.resolve(
+    env.xdgConfigHome ?? process.env.XDG_CONFIG_HOME ?? path.join(homeDir, ".config")
+  );
+  return { platform, homeDir, appDataDir, xdgConfigHome };
+}
+
+export function getGlobalClientConfigPath(
+  client: string,
+  env: PlatformPathsEnv = {}
+): string {
+  const { platform, homeDir, appDataDir, xdgConfigHome } = resolvePlatformPaths(env);
+  const norm = normalizeHarnessName(client);
+
+  switch (norm) {
+    case "claude-desktop":
+      if (platform === "win32") {
+        return path.join(appDataDir, "Claude", "claude_desktop_config.json");
+      }
+      if (platform === "darwin") {
+        return path.join(
+          homeDir,
+          "Library",
+          "Application Support",
+          "Claude",
+          "claude_desktop_config.json"
+        );
+      }
+      return path.join(xdgConfigHome, "Claude", "claude_desktop_config.json");
+
+    case "claude":
+      return path.join(homeDir, ".claude.json");
+
+    case "cursor":
+      return path.join(homeDir, ".cursor", "mcp.json");
+
+    case "vscode":
+      if (platform === "win32") {
+        return path.join(appDataDir, "Code", "User", "mcp.json");
+      }
+      if (platform === "darwin") {
+        return path.join(homeDir, "Library", "Application Support", "Code", "User", "mcp.json");
+      }
+      return path.join(xdgConfigHome, "Code", "User", "mcp.json");
+
+    case "opencode": {
+      const jsoncPath = path.join(xdgConfigHome, "opencode", "opencode.jsonc");
+      if (fs.existsSync(jsoncPath)) return jsoncPath;
+      return path.join(xdgConfigHome, "opencode", "opencode.json");
+    }
+
+    case "windsurf":
+      return path.join(homeDir, ".codeium", "windsurf", "mcp_config.json");
+
+    case "cline":
+      return path.join(
+        appDataDir,
+        "Code",
+        "User",
+        "globalStorage",
+        "saoudrizwan.claude-dev",
+        "settings",
+        "cline_mcp_settings.json"
+      );
+
+    case "roo":
+      return path.join(
+        appDataDir,
+        "Code",
+        "User",
+        "globalStorage",
+        "rooveterinaryinc.roo-cline",
+        "settings",
+        "mcp_settings.json"
+      );
+
+    case "antigravity":
+      return path.join(homeDir, ".gemini", "antigravity", "mcp_config.json");
+
+    default:
+      throw new Error(`No global config path mapping for harness ${JSON.stringify(client)}.`);
+  }
+}
+
+export function normalizeHarnessName(raw: string): string {
+  const norm = raw.trim().toLowerCase();
+  if (norm === "copilot" || norm === "github-copilot" || norm === "vs-code") return "vscode";
+  if (norm === "claude-code") return "claude";
+  if (norm === "roo-code") return "roo";
+  return norm;
 }
 
 export function detectHarnesses(workspaceRoot: string): string[] {
@@ -35,6 +270,24 @@ export function detectHarnesses(workspaceRoot: string): string[] {
     detected.push("vscode");
   }
   if (
+    fs.existsSync(path.join(workspaceRoot, "opencode.json")) ||
+    fs.existsSync(path.join(workspaceRoot, "opencode.jsonc"))
+  ) {
+    detected.push("opencode");
+  }
+  if (
+    fs.existsSync(path.join(workspaceRoot, ".windsurf")) ||
+    fs.existsSync(path.join(workspaceRoot, ".windsurfrules"))
+  ) {
+    detected.push("windsurf");
+  }
+  if (fs.existsSync(path.join(workspaceRoot, ".roo"))) {
+    detected.push("roo");
+  }
+  if (fs.existsSync(path.join(workspaceRoot, ".clinerules"))) {
+    detected.push("cline");
+  }
+  if (
     fs.existsSync(path.join(workspaceRoot, "AGENTS.md")) ||
     fs.existsSync(path.join(workspaceRoot, ".agent")) ||
     fs.existsSync(path.join(workspaceRoot, "skills"))
@@ -44,55 +297,151 @@ export function detectHarnesses(workspaceRoot: string): string[] {
   return detected.length > 0 ? detected : ["antigravity"];
 }
 
-function serverEntry(opts: {
+export function detectInstalledGlobalClients(env: PlatformPathsEnv = {}): string[] {
+  const candidates = [
+    "claude-desktop",
+    "claude",
+    "cursor",
+    "vscode",
+    "opencode",
+    "windsurf",
+    "cline",
+    "roo",
+    "antigravity",
+  ];
+  const installed: string[] = [];
+  for (const client of candidates) {
+    const cfgPath = getGlobalClientConfigPath(client, env);
+    if (fs.existsSync(cfgPath) || fs.existsSync(path.dirname(cfgPath))) {
+      installed.push(client);
+    }
+  }
+  return installed;
+}
+
+export function serverEntry(opts: {
   serverPackageRoot: string;
   dbPath: string;
-  workspaceRoot: string;
+  workspaceRoot?: string | null;
+  scope?: InstallScope;
+  portable?: boolean;
   npxPackage?: string | null;
+  includeTypeStdio?: boolean;
 }): Record<string, unknown> {
-  const env = {
+  const env: Record<string, string> = {
     MCP2_DB_PATH: path.resolve(opts.dbPath).replace(/\\/g, "/"),
-    MCP2_DEFAULT_WORKSPACE: path.resolve(opts.workspaceRoot).replace(/\\/g, "/"),
   };
+  if (opts.scope !== "global" && opts.workspaceRoot) {
+    env.MCP2_DEFAULT_WORKSPACE = path.resolve(opts.workspaceRoot).replace(/\\/g, "/");
+  }
 
+  let base: Record<string, unknown>;
   if (opts.npxPackage) {
-    return {
+    base = {
       command: "npx",
       args: ["-y", opts.npxPackage],
       env,
     };
+  } else {
+    const nodeCmd = opts.portable ? "node" : process.execPath;
+    const cliEntry = path.join(opts.serverPackageRoot, "dist", "cli.js").replace(/\\/g, "/");
+    base = {
+      command: nodeCmd,
+      args: [cliEntry],
+      env,
+    };
   }
 
-  const cliEntry = path.join(opts.serverPackageRoot, "dist", "cli.js").replace(/\\/g, "/");
+  if (opts.includeTypeStdio) {
+    return { type: "stdio", ...base };
+  }
+  return base;
+}
+
+function openCodeEntry(opts: {
+  serverPackageRoot: string;
+  dbPath: string;
+  workspaceRoot?: string | null;
+  scope?: InstallScope;
+  portable?: boolean;
+  npxPackage?: string | null;
+}): Record<string, unknown> {
+  const environment: Record<string, string> = {
+    MCP2_DB_PATH: path.resolve(opts.dbPath).replace(/\\/g, "/"),
+  };
+  if (opts.scope !== "global" && opts.workspaceRoot) {
+    environment.MCP2_DEFAULT_WORKSPACE = path.resolve(opts.workspaceRoot).replace(/\\/g, "/");
+  }
+  const command = opts.npxPackage
+    ? ["npx", "-y", opts.npxPackage]
+    : [
+        opts.portable ? "node" : process.execPath,
+        path.join(opts.serverPackageRoot, "dist", "cli.js").replace(/\\/g, "/"),
+      ];
+
   return {
-    command: "node",
-    args: [cliEntry],
-    env,
+    type: "local",
+    command,
+    environment,
+    disabled: false,
+    protocol: "auto",
   };
 }
 
-function mergeJsonFile(opts: {
+function mergeJsonAtPath(opts: {
+  absPath: string;
+  displayPath: string;
+  patchFn: (data: Record<string, unknown>) => Record<string, unknown>;
+  dryRun: boolean;
+}): string {
+  let data: Record<string, unknown> = {};
+  if (fs.existsSync(opts.absPath)) {
+    const raw = fs.readFileSync(opts.absPath, "utf8");
+    data = parseJsonc(raw);
+  }
+  const updated = opts.patchFn(data);
+  if (!opts.dryRun) {
+    atomicWriteText(opts.absPath, `${JSON.stringify(updated, null, 2)}\n`);
+  }
+  return opts.displayPath;
+}
+
+function mergeWorkspaceJson(opts: {
   workspaceRoot: string;
   relPath: string;
   patchFn: (data: Record<string, unknown>) => Record<string, unknown>;
   dryRun: boolean;
 }): string {
   const target = resolveSafePath(opts.workspaceRoot, opts.relPath);
-  let data: Record<string, unknown> = {};
-  if (fs.existsSync(target)) {
-    const raw = fs.readFileSync(target, "utf8").trim();
-    if (raw) {
-      const parsed: unknown = JSON.parse(raw);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        data = parsed as Record<string, unknown>;
-      }
-    }
-  }
-  const updated = opts.patchFn(data);
-  if (!opts.dryRun) {
-    atomicWriteText(target, `${JSON.stringify(updated, null, 2)}\n`);
-  }
-  return opts.relPath;
+  return mergeJsonAtPath({
+    absPath: target,
+    displayPath: opts.relPath,
+    patchFn: opts.patchFn,
+    dryRun: opts.dryRun,
+  });
+}
+
+function patchNestedServerKey(
+  data: Record<string, unknown>,
+  serverMapKey: "mcpServers" | "servers",
+  entry: Record<string, unknown>
+): Record<string, unknown> {
+  const existing = (data[serverMapKey] as Record<string, unknown> | undefined) ?? {};
+  existing["mcp2-core"] = entry;
+  data[serverMapKey] = existing;
+  return data;
+}
+
+function patchOpenCodeConfig(
+  data: Record<string, unknown>,
+  entry: Record<string, unknown>
+): Record<string, unknown> {
+  const mcp = (data.mcp as Record<string, unknown> | undefined) ?? {};
+  const servers = (mcp.servers as Record<string, unknown> | undefined) ?? {};
+  servers["mcp2-core"] = entry;
+  mcp.servers = servers;
+  data.mcp = mcp;
+  return data;
 }
 
 function upsertDelimitedBlock(opts: {
@@ -227,29 +576,28 @@ try {
 `;
 }
 
-interface HarnessCtx {
-  workspaceRoot: string;
-  serverPackageRoot: string;
-  dbPath: string;
-  projectId: string;
-  npxPackage?: string | null;
-  dryRun: boolean;
-}
-
 function applyClaude(ctx: HarnessCtx): string[] {
+  if (ctx.scope === "global") {
+    const absPath = getGlobalClientConfigPath("claude", ctx.platformEnv);
+    const entry = serverEntry({ ...ctx, scope: "global" });
+    return [
+      mergeJsonAtPath({
+        absPath,
+        displayPath: absPath,
+        patchFn: (data) => patchNestedServerKey(data, "mcpServers", entry),
+        dryRun: ctx.dryRun,
+      }),
+    ];
+  }
+
   const files: string[] = [];
   const entry = serverEntry(ctx);
 
   files.push(
-    mergeJsonFile({
+    mergeWorkspaceJson({
       workspaceRoot: ctx.workspaceRoot,
       relPath: ".mcp.json",
-      patchFn: (data) => {
-        const servers = (data.mcpServers as Record<string, unknown>) ?? {};
-        servers["mcp2-core"] = entry;
-        data.mcpServers = servers;
-        return data;
-      },
+      patchFn: (data) => patchNestedServerKey(data, "mcpServers", entry),
       dryRun: ctx.dryRun,
     })
   );
@@ -276,7 +624,7 @@ function applyClaude(ctx: HarnessCtx): string[] {
   files.push(preRel, startRel);
 
   files.push(
-    mergeJsonFile({
+    mergeWorkspaceJson({
       workspaceRoot: ctx.workspaceRoot,
       relPath: ".claude/settings.json",
       patchFn: (data) => {
@@ -307,20 +655,41 @@ function applyClaude(ctx: HarnessCtx): string[] {
   return files;
 }
 
+function applyClaudeDesktop(ctx: HarnessCtx): string[] {
+  const absPath = getGlobalClientConfigPath("claude-desktop", ctx.platformEnv);
+  const entry = serverEntry({ ...ctx, scope: "global" });
+  return [
+    mergeJsonAtPath({
+      absPath,
+      displayPath: absPath,
+      patchFn: (data) => patchNestedServerKey(data, "mcpServers", entry),
+      dryRun: ctx.dryRun,
+    }),
+  ];
+}
+
 function applyCursor(ctx: HarnessCtx): string[] {
+  if (ctx.scope === "global") {
+    const absPath = getGlobalClientConfigPath("cursor", ctx.platformEnv);
+    const entry = serverEntry({ ...ctx, scope: "global" });
+    return [
+      mergeJsonAtPath({
+        absPath,
+        displayPath: absPath,
+        patchFn: (data) => patchNestedServerKey(data, "mcpServers", entry),
+        dryRun: ctx.dryRun,
+      }),
+    ];
+  }
+
   const files: string[] = [];
   const entry = serverEntry(ctx);
 
   files.push(
-    mergeJsonFile({
+    mergeWorkspaceJson({
       workspaceRoot: ctx.workspaceRoot,
       relPath: ".cursor/mcp.json",
-      patchFn: (data) => {
-        const servers = (data.mcpServers as Record<string, unknown>) ?? {};
-        servers["mcp2-core"] = entry;
-        data.mcpServers = servers;
-        return data;
-      },
+      patchFn: (data) => patchNestedServerKey(data, "mcpServers", entry),
       dryRun: ctx.dryRun,
     })
   );
@@ -353,20 +722,27 @@ Al crear o editar archivos \`.md\`, \`.yaml\`, \`.yml\` o \`.json\`:
 }
 
 function applyVscode(ctx: HarnessCtx): string[] {
+  if (ctx.scope === "global") {
+    const absPath = getGlobalClientConfigPath("vscode", ctx.platformEnv);
+    const entry = serverEntry({ ...ctx, scope: "global", includeTypeStdio: true });
+    return [
+      mergeJsonAtPath({
+        absPath,
+        displayPath: absPath,
+        patchFn: (data) => patchNestedServerKey(data, "servers", entry),
+        dryRun: ctx.dryRun,
+      }),
+    ];
+  }
+
   const files: string[] = [];
-  const entry = serverEntry(ctx);
+  const entry = serverEntry({ ...ctx, includeTypeStdio: true });
 
   files.push(
-    mergeJsonFile({
+    mergeWorkspaceJson({
       workspaceRoot: ctx.workspaceRoot,
       relPath: ".vscode/mcp.json",
-      patchFn: (data) => {
-        // VS Code .vscode/mcp.json uses top-level "servers" key
-        const servers = (data.servers as Record<string, unknown>) ?? {};
-        servers["mcp2-core"] = entry;
-        data.servers = servers;
-        return data;
-      },
+      patchFn: (data) => patchNestedServerKey(data, "servers", entry),
       dryRun: ctx.dryRun,
     })
   );
@@ -383,7 +759,142 @@ function applyVscode(ctx: HarnessCtx): string[] {
   return files;
 }
 
+function applyOpenCode(ctx: HarnessCtx): string[] {
+  if (ctx.scope === "global") {
+    const absPath = getGlobalClientConfigPath("opencode", ctx.platformEnv);
+    const entry = openCodeEntry({ ...ctx, scope: "global" });
+    return [
+      mergeJsonAtPath({
+        absPath,
+        displayPath: absPath,
+        patchFn: (data) => patchOpenCodeConfig(data, entry),
+        dryRun: ctx.dryRun,
+      }),
+    ];
+  }
+
+  const files: string[] = [];
+  const entry = openCodeEntry(ctx);
+  files.push(
+    mergeWorkspaceJson({
+      workspaceRoot: ctx.workspaceRoot,
+      relPath: "opencode.json",
+      patchFn: (data) => patchOpenCodeConfig(data, entry),
+      dryRun: ctx.dryRun,
+    })
+  );
+  files.push(
+    upsertDelimitedBlock({
+      workspaceRoot: ctx.workspaceRoot,
+      relPath: "AGENTS.md",
+      headerTitle: "AGENTS.md",
+      blockBody: rulesMarkdown(ctx.projectId),
+      dryRun: ctx.dryRun,
+    })
+  );
+  return files;
+}
+
+function applyWindsurf(ctx: HarnessCtx): string[] {
+  if (ctx.scope === "global") {
+    const absPath = getGlobalClientConfigPath("windsurf", ctx.platformEnv);
+    const entry = serverEntry({ ...ctx, scope: "global" });
+    return [
+      mergeJsonAtPath({
+        absPath,
+        displayPath: absPath,
+        patchFn: (data) => patchNestedServerKey(data, "mcpServers", entry),
+        dryRun: ctx.dryRun,
+      }),
+    ];
+  }
+
+  return [
+    upsertDelimitedBlock({
+      workspaceRoot: ctx.workspaceRoot,
+      relPath: ".windsurf/rules/mcp2-core.md",
+      headerTitle: "Windsurf MCP 2.0 Rules",
+      blockBody: rulesMarkdown(ctx.projectId),
+      dryRun: ctx.dryRun,
+    }),
+  ];
+}
+
+function applyCline(ctx: HarnessCtx): string[] {
+  if (ctx.scope === "global") {
+    const absPath = getGlobalClientConfigPath("cline", ctx.platformEnv);
+    const entry = serverEntry({ ...ctx, scope: "global" });
+    return [
+      mergeJsonAtPath({
+        absPath,
+        displayPath: absPath,
+        patchFn: (data) => patchNestedServerKey(data, "mcpServers", entry),
+        dryRun: ctx.dryRun,
+      }),
+    ];
+  }
+
+  return [
+    upsertDelimitedBlock({
+      workspaceRoot: ctx.workspaceRoot,
+      relPath: ".clinerules/mcp2-core.md",
+      headerTitle: "Cline MCP 2.0 Rules",
+      blockBody: rulesMarkdown(ctx.projectId),
+      dryRun: ctx.dryRun,
+    }),
+  ];
+}
+
+function applyRoo(ctx: HarnessCtx): string[] {
+  if (ctx.scope === "global") {
+    const absPath = getGlobalClientConfigPath("roo", ctx.platformEnv);
+    const entry = serverEntry({ ...ctx, scope: "global" });
+    return [
+      mergeJsonAtPath({
+        absPath,
+        displayPath: absPath,
+        patchFn: (data) => patchNestedServerKey(data, "mcpServers", entry),
+        dryRun: ctx.dryRun,
+      }),
+    ];
+  }
+
+  const files: string[] = [];
+  const entry = serverEntry(ctx);
+  files.push(
+    mergeWorkspaceJson({
+      workspaceRoot: ctx.workspaceRoot,
+      relPath: ".roo/mcp.json",
+      patchFn: (data) => patchNestedServerKey(data, "mcpServers", entry),
+      dryRun: ctx.dryRun,
+    })
+  );
+  files.push(
+    upsertDelimitedBlock({
+      workspaceRoot: ctx.workspaceRoot,
+      relPath: ".roo/rules/mcp2-core.md",
+      headerTitle: "Roo Code MCP 2.0 Rules",
+      blockBody: rulesMarkdown(ctx.projectId),
+      dryRun: ctx.dryRun,
+    })
+  );
+  return files;
+}
+
 function applyAntigravity(ctx: HarnessCtx): string[] {
+  if (ctx.scope === "global") {
+    const absPath = getGlobalClientConfigPath("antigravity", ctx.platformEnv);
+    const entry = serverEntry({ ...ctx, scope: "global" });
+    return [
+      mergeJsonAtPath({
+        absPath,
+        displayPath: absPath,
+        patchFn: (data) => patchNestedServerKey(data, "mcpServers", entry),
+        dryRun: ctx.dryRun,
+      }),
+    ];
+  }
+
   const files: string[] = [];
   files.push(
     upsertDelimitedBlock({
@@ -407,53 +918,265 @@ function applyAntigravity(ctx: HarnessCtx): string[] {
   return files;
 }
 
+const ADAPTER_DISPATCH: Record<string, (ctx: HarnessCtx) => string[]> = {
+  claude: applyClaude,
+  "claude-desktop": applyClaudeDesktop,
+  cursor: applyCursor,
+  vscode: applyVscode,
+  opencode: applyOpenCode,
+  windsurf: applyWindsurf,
+  cline: applyCline,
+  roo: applyRoo,
+  antigravity: applyAntigravity,
+};
+
+function resolveTargets(
+  rawHarness: string | undefined,
+  scope: InstallScope,
+  workspaceRoot: string,
+  platformEnv: PlatformPathsEnv
+): string[] {
+  const raw = (rawHarness ?? "auto").trim().toLowerCase();
+  if (raw === "auto") {
+    if (scope === "global") {
+      const detected = detectInstalledGlobalClients(platformEnv);
+      return detected.length > 0 ? detected : ["claude-desktop", "cursor", "vscode", "opencode"];
+    }
+    return detectHarnesses(workspaceRoot);
+  }
+
+  if (raw === "all") {
+    return scope === "global"
+      ? Object.keys(ADAPTER_DISPATCH)
+      : [...PROJECT_DEFAULT_HARNESSES];
+  }
+
+  const targets: string[] = [];
+  for (const part of raw.split(",")) {
+    const norm = normalizeHarnessName(part);
+    if (!norm) continue;
+    if (!(norm in ADAPTER_DISPATCH)) {
+      throw new Error(
+        `Unsupported harness ${JSON.stringify(part)}. Expected auto, all, or ${SUPPORTED_HARNESSES.join(", ")}.`
+      );
+    }
+    if (!targets.includes(norm)) targets.push(norm);
+  }
+
+  if (targets.length === 0) {
+    throw new Error("No valid harness names provided.");
+  }
+  return targets;
+}
+
 export function applyHarnessConfigs(opts: {
   workspaceRoot: string;
   serverPackageRoot: string;
   dbPath: string;
   projectId: string;
   harness?: string;
+  scope?: InstallScope;
+  portable?: boolean;
   npxPackage?: string | null;
   dryRun?: boolean;
-}): { harnesses: string[]; generated_files: string[]; status: string } {
-  const norm = (opts.harness ?? "auto").trim().toLowerCase();
-  let targets: string[];
-  if (norm === "auto") {
-    targets = detectHarnesses(opts.workspaceRoot);
-  } else if (norm === "all") {
-    targets = [...SUPPORTED_HARNESSES];
-  } else if ((SUPPORTED_HARNESSES as readonly string[]).includes(norm)) {
-    targets = [norm];
-  } else {
-    throw new Error(
-      `Unsupported harness ${JSON.stringify(opts.harness)}. Expected auto, all, or ${SUPPORTED_HARNESSES.join(", ")}.`
-    );
-  }
-
-  const dispatch: Record<string, (ctx: HarnessCtx) => string[]> = {
-    claude: applyClaude,
-    cursor: applyCursor,
-    vscode: applyVscode,
-    antigravity: applyAntigravity,
-  };
+  platformEnv?: PlatformPathsEnv;
+}): { harnesses: string[]; scope: InstallScope; generated_files: string[]; status: string } {
+  const scope: InstallScope = opts.scope === "global" ? "global" : "project";
+  const platformEnv = opts.platformEnv ?? {};
+  const targets = resolveTargets(opts.harness, scope, opts.workspaceRoot, platformEnv);
 
   const ctx: HarnessCtx = {
     workspaceRoot: opts.workspaceRoot,
     serverPackageRoot: opts.serverPackageRoot,
     dbPath: opts.dbPath,
     projectId: opts.projectId,
+    scope,
+    portable: Boolean(opts.portable),
     npxPackage: opts.npxPackage ?? null,
     dryRun: Boolean(opts.dryRun),
+    platformEnv,
   };
 
   const generated: string[] = [];
   for (const name of targets) {
-    generated.push(...dispatch[name]!(ctx));
+    // claude-desktop only has a global config; never pollute repo root.
+    if (name === "claude-desktop" && ctx.scope === "project") {
+      generated.push(...applyClaudeDesktop({ ...ctx, scope: "global" }));
+      continue;
+    }
+    generated.push(...ADAPTER_DISPATCH[name]!(ctx));
   }
 
   return {
     harnesses: targets,
+    scope,
     generated_files: generated,
     status: ctx.dryRun ? "dry_run" : "ok",
+  };
+}
+
+/** Generate ready-to-paste client configs for stdio and streamable-http transports. */
+export function buildClientConfigSnippets(opts: {
+  serverPackageRoot: string;
+  dbPath: string;
+  workspaceRoot?: string;
+  portable?: boolean;
+  npxPackage?: string | null;
+  httpUrl?: string;
+  platformEnv?: PlatformPathsEnv;
+}): Record<string, unknown> {
+  const globalStdio = serverEntry({
+    serverPackageRoot: opts.serverPackageRoot,
+    dbPath: opts.dbPath,
+    scope: "global",
+    portable: opts.portable,
+    npxPackage: opts.npxPackage,
+  });
+  const vscodeGlobal = serverEntry({
+    serverPackageRoot: opts.serverPackageRoot,
+    dbPath: opts.dbPath,
+    scope: "global",
+    portable: opts.portable,
+    npxPackage: opts.npxPackage,
+    includeTypeStdio: true,
+  });
+  const ocGlobal = openCodeEntry({
+    serverPackageRoot: opts.serverPackageRoot,
+    dbPath: opts.dbPath,
+    scope: "global",
+    portable: opts.portable,
+    npxPackage: opts.npxPackage,
+  });
+
+  const dbForward = path.resolve(opts.dbPath).replace(/\\/g, "/");
+  const cliJs = path.join(opts.serverPackageRoot, "dist", "cli.js").replace(/\\/g, "/");
+  const nodeBin = opts.portable ? "node" : process.execPath;
+  const httpUrl = opts.httpUrl ?? "http://127.0.0.1:8765/mcp";
+
+  return {
+    claude_desktop: {
+      config_path: getGlobalClientConfigPath("claude-desktop", opts.platformEnv),
+      config: { mcpServers: { "mcp2-core": globalStdio } },
+    },
+    claude_code: {
+      cli_command: opts.npxPackage
+        ? `claude mcp add --scope user mcp2-core -e MCP2_DB_PATH=${dbForward} -- npx -y ${opts.npxPackage}`
+        : `claude mcp add --scope user mcp2-core -e MCP2_DB_PATH=${dbForward} -- "${nodeBin}" "${cliJs}"`,
+      project_mcp_json: {
+        mcpServers: {
+          "mcp2-core": serverEntry({
+            serverPackageRoot: opts.serverPackageRoot,
+            dbPath: opts.dbPath,
+            workspaceRoot: opts.workspaceRoot,
+            scope: "project",
+            portable: opts.portable,
+            npxPackage: opts.npxPackage,
+          }),
+        },
+      },
+    },
+    cursor: {
+      global_config_path: getGlobalClientConfigPath("cursor", opts.platformEnv),
+      config: { mcpServers: { "mcp2-core": globalStdio } },
+    },
+    vscode_copilot: {
+      user_config_path: getGlobalClientConfigPath("vscode", opts.platformEnv),
+      workspace_config_path: ".vscode/mcp.json",
+      config: { servers: { "mcp2-core": vscodeGlobal } },
+      http_config: { servers: { "mcp2-core": { type: "http", url: httpUrl } } },
+    },
+    windsurf: {
+      config_path: getGlobalClientConfigPath("windsurf", opts.platformEnv),
+      config: { mcpServers: { "mcp2-core": globalStdio } },
+    },
+    opencode: {
+      config_path: getGlobalClientConfigPath("opencode", opts.platformEnv),
+      config: { mcp: { servers: { "mcp2-core": ocGlobal } } },
+    },
+    cline: {
+      config_path: getGlobalClientConfigPath("cline", opts.platformEnv),
+      config: { mcpServers: { "mcp2-core": globalStdio } },
+    },
+    roo_code: {
+      global_config_path: getGlobalClientConfigPath("roo", opts.platformEnv),
+      config: { mcpServers: { "mcp2-core": globalStdio } },
+    },
+    streamable_http_server: {
+      start_command: `"${nodeBin}" "${cliJs}" --transport streamable-http --host 127.0.0.1 --port 8765`,
+      endpoint: httpUrl,
+      health: httpUrl.replace(/\/mcp\/?$/, "/health"),
+    },
+  };
+}
+
+function checkConfiguredInClient(client: string, cfgPath: string): {
+  installed_client: boolean;
+  config_exists: boolean;
+  configured: boolean;
+} {
+  const dirExists = fs.existsSync(path.dirname(cfgPath));
+  const exists = fs.existsSync(cfgPath);
+  if (!exists) {
+    return { installed_client: dirExists, config_exists: false, configured: false };
+  }
+  try {
+    const parsed = parseJsonc(fs.readFileSync(cfgPath, "utf8"));
+    let configured = false;
+    if (client === "vscode") {
+      configured = Boolean((parsed.servers as Record<string, unknown> | undefined)?.["mcp2-core"]);
+    } else if (client === "opencode") {
+      const mcp = parsed.mcp as Record<string, unknown> | undefined;
+      configured = Boolean((mcp?.servers as Record<string, unknown> | undefined)?.["mcp2-core"]);
+    } else {
+      configured = Boolean((parsed.mcpServers as Record<string, unknown> | undefined)?.["mcp2-core"]);
+    }
+    return { installed_client: true, config_exists: true, configured };
+  } catch {
+    return { installed_client: true, config_exists: true, configured: false };
+  }
+}
+
+export function inspectEnvironment(opts: {
+  serverPackageRoot: string;
+  dbPath: string;
+  platformEnv?: PlatformPathsEnv;
+}): Record<string, unknown> {
+  const [majorStr, minorStr] = process.versions.node.split(".");
+  const major = Number(majorStr ?? 0);
+  const minor = Number(minorStr ?? 0);
+  const nodeOk = major > 22 || (major === 22 && minor >= 5);
+
+  const cliEntry = path.join(opts.serverPackageRoot, "dist", "cli.js");
+  const built = fs.existsSync(cliEntry);
+
+  const clientsToCheck = [
+    "claude-desktop",
+    "claude",
+    "cursor",
+    "vscode",
+    "opencode",
+    "windsurf",
+    "cline",
+    "roo",
+    "antigravity",
+  ];
+  const clients: Record<string, unknown> = {};
+  for (const client of clientsToCheck) {
+    const cfgPath = getGlobalClientConfigPath(client, opts.platformEnv);
+    clients[client] = {
+      config_path: cfgPath,
+      ...checkConfiguredInClient(client, cfgPath),
+    };
+  }
+
+  return {
+    node_version: process.versions.node,
+    node_ok: nodeOk,
+    package_root: opts.serverPackageRoot,
+    cli_entry: cliEntry,
+    cli_built: built,
+    db_path: path.resolve(opts.dbPath),
+    db_exists: fs.existsSync(opts.dbPath),
+    clients,
   };
 }

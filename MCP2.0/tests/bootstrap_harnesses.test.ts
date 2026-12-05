@@ -9,6 +9,12 @@ import { afterEach, test } from "node:test";
 
 import { bootstrapWorkspace } from "../src/bootstrap.js";
 import { loadSettings } from "../src/config.js";
+import {
+  applyHarnessConfigs,
+  buildClientConfigSnippets,
+  getGlobalClientConfigPath,
+  inspectEnvironment,
+} from "../src/harness_adapters.js";
 import { Database } from "../src/memory_engine/db.js";
 import { HybridSearchEngine } from "../src/memory_engine/hybrid_search.js";
 import { MemoryStore } from "../src/memory_engine/memory_store.js";
@@ -125,4 +131,96 @@ test("bootstrap scans stack, seeds SQLite, and configures all harnesses in pure 
   } finally {
     db.close();
   }
+});
+
+test("global client adapters configure Claude Desktop, Copilot, Cursor, OpenCode JSONC, Windsurf without pinning workspace", () => {
+  const dir = makeTempDir("mcp2-global-");
+  const fakeHome = path.join(dir, "home");
+  const fakeAppData = path.join(dir, "appdata");
+  const fakeXdg = path.join(dir, "xdg");
+  const ws = path.join(dir, "workspace");
+  fs.mkdirSync(ws, { recursive: true });
+  fs.mkdirSync(path.join(fakeXdg, "opencode"), { recursive: true });
+
+  // Existing opencode.jsonc with comments & trailing comma
+  const ocJsonc = path.join(fakeXdg, "opencode", "opencode.jsonc");
+  fs.writeFileSync(
+    ocJsonc,
+    `{
+      // Comentario de OpenCode
+      "model": "google/gemini-2.5-flash",
+      "mcp": {
+        "servers": {
+          "existing": { "type": "local", "command": ["echo"], },
+        },
+      },
+    }`,
+    "utf8"
+  );
+
+  const platformEnv = {
+    homeDir: fakeHome,
+    appDataDir: fakeAppData,
+    xdgConfigHome: fakeXdg,
+    platform: "win32" as const,
+  };
+  const settings = loadSettings({ dbPath: path.join(dir, "knowledge.db"), workspace: ws });
+
+  const res = applyHarnessConfigs({
+    workspaceRoot: ws,
+    serverPackageRoot: settings.packageRoot,
+    dbPath: settings.dbPath,
+    projectId: "demo-proj",
+    harness: "claude-desktop,claude,cursor,copilot,opencode,windsurf",
+    scope: "global",
+    platformEnv,
+  });
+
+  assert.equal(res.status, "ok");
+  assert.equal(res.scope, "global");
+
+  // Claude Desktop config (no MCP2_DEFAULT_WORKSPACE)
+  const cdCfg = JSON.parse(
+    fs.readFileSync(getGlobalClientConfigPath("claude-desktop", platformEnv), "utf8")
+  ) as { mcpServers: Record<string, { env: Record<string, string> }> };
+  assert.ok("mcp2-core" in cdCfg.mcpServers);
+  assert.equal(cdCfg.mcpServers["mcp2-core"]!.env.MCP2_DEFAULT_WORKSPACE, undefined);
+
+  // Copilot / VS Code global config includes type: "stdio" under "servers"
+  const vsCfg = JSON.parse(
+    fs.readFileSync(getGlobalClientConfigPath("vscode", platformEnv), "utf8")
+  ) as { servers: Record<string, { type: string; env: Record<string, string> }> };
+  assert.equal(vsCfg.servers["mcp2-core"]!.type, "stdio");
+  assert.equal(vsCfg.servers["mcp2-core"]!.env.MCP2_DEFAULT_WORKSPACE, undefined);
+
+  // OpenCode JSONC preserved existing key & merged mcp2-core under mcp.servers
+  const ocCfg = JSON.parse(fs.readFileSync(ocJsonc, "utf8")) as {
+    model: string;
+    mcp: { servers: Record<string, { type: string; protocol: string }> };
+  };
+  assert.equal(ocCfg.model, "google/gemini-2.5-flash");
+  assert.ok("existing" in ocCfg.mcp.servers);
+  assert.equal(ocCfg.mcp.servers["mcp2-core"]!.type, "local");
+  assert.equal(ocCfg.mcp.servers["mcp2-core"]!.protocol, "auto");
+
+  const doctor = inspectEnvironment({
+    serverPackageRoot: settings.packageRoot,
+    dbPath: settings.dbPath,
+    platformEnv,
+  }) as { clients: Record<string, { configured: boolean }> };
+  assert.equal(doctor.clients["claude-desktop"]!.configured, true);
+  assert.equal(doctor.clients["vscode"]!.configured, true);
+  assert.equal(doctor.clients["opencode"]!.configured, true);
+  assert.equal(doctor.clients["windsurf"]!.configured, true);
+
+  const snippets = buildClientConfigSnippets({
+    serverPackageRoot: settings.packageRoot,
+    dbPath: settings.dbPath,
+    workspaceRoot: ws,
+    portable: true,
+    platformEnv,
+  });
+  assert.ok("claude_desktop" in snippets);
+  assert.ok("vscode_copilot" in snippets);
+  assert.ok("streamable_http_server" in snippets);
 });

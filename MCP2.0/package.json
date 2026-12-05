@@ -17,6 +17,7 @@
   "bin": {
     "mcp2-server": "./dist/cli.js",
     "mcp2-init": "./dist/bootstrap.js",
+    "mcp2-connect": "./dist/bootstrap.js",
     "mcp2-embed": "./dist/memory_engine/embed_cli.js"
   },
   "files": [

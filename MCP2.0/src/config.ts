@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 export interface Settings {
   dbPath: string;
   defaultWorkspace: string;
+  hasExplicitWorkspace: boolean;
   packageRoot: string;
   templatesDir: string;
   customTemplatesDir: string | null;
@@ -66,7 +67,8 @@ export function loadSettings(overrides: SettingsOverrides = {}): Settings {
   const resolvedDb = rawDb ? path.resolve(expandHome(rawDb)) : defaultDbPath();
 
   const rawWs = overrides.workspace ?? process.env.MCP2_DEFAULT_WORKSPACE;
-  const resolvedWs = path.resolve(rawWs ? expandHome(rawWs) : process.cwd());
+  const hasExplicitWorkspace = Boolean(rawWs && rawWs.trim());
+  const resolvedWs = path.resolve(hasExplicitWorkspace ? expandHome(rawWs!.trim()) : process.cwd());
 
   const rawCustomTpl =
     overrides.customTemplatesDir !== undefined
@@ -80,6 +82,7 @@ export function loadSettings(overrides: SettingsOverrides = {}): Settings {
   return {
     dbPath: resolvedDb,
     defaultWorkspace: resolvedWs,
+    hasExplicitWorkspace,
     packageRoot: pkgRoot,
     templatesDir: path.join(pkgRoot, "templates"),
     customTemplatesDir: customTpl,
@@ -120,4 +123,57 @@ export function isDirectCliRun(importMetaUrl: string): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * Detect GUI-launcher / OS system directories (e.g. Claude Desktop spawning in System32, /, or ~)
+ * so global MCP clients without an open project do not pollute the DB with fake workspaces.
+ */
+export function isLikelySystemOrHomeDir(dirPath: string): boolean {
+  const resolved = path.resolve(dirPath);
+  const norm = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  const parsed = path.parse(resolved);
+  if (norm === (process.platform === "win32" ? parsed.root.toLowerCase() : parsed.root)) {
+    return true;
+  }
+
+  const home = path.resolve(os.homedir());
+  if (norm === (process.platform === "win32" ? home.toLowerCase() : home)) {
+    return true;
+  }
+
+  const systemCandidates = [
+    process.env.SystemRoot,
+    process.env.WINDIR,
+    process.env.ProgramFiles,
+    process.env["ProgramFiles(x86)"],
+    process.env.LOCALAPPDATA,
+    process.env.APPDATA,
+    os.tmpdir(),
+    "/Applications",
+    "/System",
+    "/usr",
+    "/bin",
+  ].filter((p): p is string => Boolean(p && p.trim()));
+
+  for (const candidate of systemCandidates) {
+    const base = path.resolve(candidate);
+    const cmpBase = process.platform === "win32" ? base.toLowerCase() : base;
+    if (norm === cmpBase) return true;
+    // Direct matches under OS system folders (System32, SysWOW64, WindowsApps, Claude.exe dir, etc.)
+    if (process.platform === "win32") {
+      const winRoot = path.resolve(process.env.SystemRoot || "C:\\Windows").toLowerCase();
+      if (norm.startsWith(`${winRoot}${path.sep}`)) return true;
+      const localApp = process.env.LOCALAPPDATA
+        ? path.resolve(process.env.LOCALAPPDATA).toLowerCase()
+        : null;
+      if (localApp && (norm.startsWith(`${localApp}\\programs`) || norm.startsWith(`${localApp}\\anthropic`) || norm.startsWith(`${localApp}\\claude`))) {
+        return true;
+      }
+    } else if (norm.startsWith("/applications/") || norm.startsWith("/system/") || norm.startsWith("/usr/")) {
+      return true;
+    }
+  }
+
+  return false;
 }

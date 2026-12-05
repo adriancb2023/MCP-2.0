@@ -5,13 +5,14 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, test } from "node:test";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import { createMcpHandler } from "@modelcontextprotocol/server";
 
-import { loadSettings } from "../src/config.js";
+import { deriveProjectId, loadSettings } from "../src/config.js";
 import { createContext, createMcpServer } from "../src/server.js";
 
 const tempDirs: string[] = [];
@@ -286,6 +287,156 @@ test("e2e onboarding detects read-only harness, surfaces workspace templates, an
       onboarding?: unknown;
     };
     assert.equal(secondPayload.onboarding, undefined);
+  } finally {
+    await client.close();
+  }
+});
+
+test("e2e universal client compatibility: clean tool schemas, prompts, annotations, and dynamic MCP roots", async () => {
+  const dir = makeTempDir("mcp2-roots-");
+  const repoA = path.join(dir, "repo-alpha");
+  const repoB = path.join(dir, "repo-beta");
+  fs.mkdirSync(repoA, { recursive: true });
+  fs.mkdirSync(repoB, { recursive: true });
+  fs.writeFileSync(path.join(repoA, "package.json"), '{"name":"repo-alpha"}', "utf8");
+  fs.writeFileSync(path.join(repoB, "package.json"), '{"name":"repo-beta"}', "utf8");
+
+  const dbPath = path.join(dir, "global.db");
+  const settings = loadSettings({ dbPath });
+  const cliJs = path.join(settings.packageRoot, "dist", "cli.js");
+
+  let activeRoots = [{ uri: pathToFileURL(repoA).href, name: "repo-alpha" }];
+
+  // Spawn without --workspace or MCP2_DEFAULT_WORKSPACE (simulating global client install)
+  const client = new Client(
+    { name: "universal-ide-client", version: "1.0.0" },
+    { capabilities: { roots: { listChanged: true } } }
+  );
+  client.setRequestHandler("roots/list", async () => ({ roots: activeRoots }));
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [cliJs, "--transport", "stdio", "--db", dbPath],
+    cwd: os.homedir(),
+  });
+
+  await client.connect(transport);
+  try {
+    // 1. Verify strict schema compatibility (no propertyNames, no nullable union arrays)
+    const toolsRes = await client.listTools();
+    const toolsJson = JSON.stringify(toolsRes.tools);
+    assert.ok(!toolsJson.includes('"propertyNames"'), "execute ops must not emit propertyNames");
+    assert.ok(!toolsJson.includes('"null"'), "optional fields must not emit null type unions");
+
+    const searchTool = toolsRes.tools.find((t) => t.name === "search");
+    assert.equal(searchTool?.annotations?.readOnlyHint, true);
+
+    // 2. Verify prompts exist
+    const promptsRes = await client.listPrompts();
+    const promptNames = new Set(promptsRes.prompts.map((p) => p.name));
+    for (const expected of ["context", "setup", "save", "doc"]) {
+      assert.ok(promptNames.has(expected), `Expected prompt ${expected}`);
+    }
+    const promptMsg = await client.getPrompt({ name: "context", arguments: { topic: "auth" } });
+    assert.ok(String((promptMsg.messages[0]?.content as { text?: string })?.text).includes("auth"));
+
+    // 3. Verify search resolves repoA via MCP roots and tolerates explicit null args
+    const firstSearch = await client.callTool({
+      name: "search",
+      arguments: { target: "all", query: "alpha", project_id: null },
+    });
+    const firstPayload = JSON.parse(String((firstSearch.content[0] as { text?: string }).text)) as {
+      active_project_id: string;
+      workspace_source: string;
+    };
+    assert.equal(firstPayload.active_project_id, deriveProjectId(repoA));
+    assert.equal(firstPayload.workspace_source, "mcp_roots");
+
+    // 4. Switch workspace root dynamically via roots/list_changed and verify execute writes into repoB
+    activeRoots = [{ uri: pathToFileURL(repoB).href, name: "repo-beta" }];
+    await client.notification({ method: "notifications/roots/list_changed" });
+
+    const execRes = await client.callTool({
+      name: "execute",
+      arguments: {
+        ops: [
+          {
+            op: "doc.create",
+            template: "adr",
+            path: "@docs/0001-beta.md",
+            vars: { title: "Beta ADR", context: "Test roots switch", decision: "Use roots" },
+          },
+        ],
+      },
+    });
+    const execPayload = JSON.parse(String((execRes.content[0] as { text?: string }).text)) as {
+      project_id: string;
+      workspace_source: string;
+    };
+    assert.equal(execPayload.project_id, deriveProjectId(repoB));
+    assert.equal(execPayload.workspace_source, "mcp_roots");
+    assert.ok(fs.existsSync(path.join(repoB, "docs", "0001-beta.md")));
+  } finally {
+    await client.close();
+  }
+});
+
+test("e2e unbound global client (Claude Desktop mode): does not pollute DB with homedir and supports global memory", async () => {
+  const dir = makeTempDir("mcp2-unbound-");
+  const dbPath = path.join(dir, "global.db");
+  const settings = loadSettings({ dbPath });
+  const cliJs = path.join(settings.packageRoot, "dist", "cli.js");
+
+  const client = new Client({ name: "claude-desktop-sim", version: "1.0.0" });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [cliJs, "--transport", "stdio", "--db", dbPath],
+    cwd: os.homedir(),
+  });
+
+  await client.connect(transport);
+  try {
+    // 1. Search without workspace returns unbound status & zero fake projects
+    const searchRes = await client.callTool({
+      name: "search",
+      arguments: { target: "projects" },
+    });
+    const projPayload = JSON.parse(String((searchRes.content[0] as { text?: string }).text)) as {
+      projects: unknown[];
+      active_workspace: string | null;
+      workspace_source: string;
+    };
+    assert.equal(projPayload.projects.length, 0);
+    assert.equal(projPayload.active_workspace, null);
+    assert.equal(projPayload.workspace_source, "unbound");
+
+    // 2. Global memory + knowledge.record succeed without a workspace
+    const saveGlobal = await client.callTool({
+      name: "execute",
+      arguments: {
+        ops: [
+          {
+            op: "knowledge.record",
+            kind: "error_fix",
+            scope: "global",
+            language: "typescript",
+            title: "Avoid System32 fake workspace",
+            solution: "Treat launcher cwd as unbound unless roots or workspace_root are provided.",
+          },
+        ],
+      },
+    });
+    assert.notEqual(saveGlobal.isError, true);
+
+    // 3. File creation without workspace_root fails cleanly instead of writing into os.homedir()
+    const failDoc = await client.callTool({
+      name: "execute",
+      arguments: {
+        ops: [{ op: "doc.create", template: "adr", path: "0001-bad.md", vars: { title: "Bad" } }],
+      },
+    });
+    assert.equal(failDoc.isError, true);
+    assert.ok(String((failDoc.content[0] as { text?: string }).text).includes("workspace_root"));
   } finally {
     await client.close();
   }

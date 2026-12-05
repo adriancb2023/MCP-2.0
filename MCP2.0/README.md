@@ -95,15 +95,17 @@ Para que el harness delegue automáticamente la creación/edición de `.md`, `.y
 
 ## 4. Llamadas MCP exactas (Superficie mínima)
 
-El servidor expone únicamente **2 Tools** (y soporte estándar de **Resources**, **Skills** y `server/discover` para MCP `2026-07-28`):
+El servidor expone únicamente **2 Tools** (y soporte estándar de **Resources**, **Prompts**, **MCP Roots** y `server/discover` para MCP `2026-07-28`):
 
 | Primitiva | Nombre | Propósito |
 | :--- | :--- | :--- |
 | **RPC (MCP 2.0)** | `server/discover` | Anuncia versión (`2026-07-28` + fallback *legacy*), capacidades y `ttlMs` |
-| **Tool** | `search` | Busca plantillas, operaciones disponibles, memoria de proyecto y conocimiento de código |
-| **Tool** | `execute` | Ejecuta un lote de operaciones sobre archivos (`.md`/`.yaml`) o sobre la memoria/conocimiento |
+| **Tool** | `search` | Busca memoria, conocimiento de código, plantillas, proyectos o capacidades (`readOnlyHint`) |
+| **Tool** | `execute` | Ejecuta un lote de operaciones sobre archivos (`.md`/`.yaml`/`.json`), memoria o bootstrap |
 | **Resource** | `memory://index` | Índice compacto de proyectos, decisiones activas y conteo de conocimiento |
+| **Resource** | `memory://project/{project_id}` | Lista y expone el contexto/preferencias de cada proyecto guardado |
 | **Resource** | `templates://catalog` | Lista de plantillas disponibles para `.md`, `.yaml`, `.json` |
+| **Prompts** | `context`, `setup`, `save`, `doc` | Atajos `/` en Claude Code, VS Code Copilot y Claude Desktop |
 | **Skill** | `skill://mcp2-core/SKILL.md` | Guía compacta de uso (*progressive disclosure*) para el agente |
 
 ---
@@ -559,61 +561,62 @@ MCP2.0/
 
 ---
 
-## 9. Configuración en harnesses y empaquetado npm
+## 9. Conectar como MCP en Claude, Cursor, Copilot, OpenCode, Windsurf...
 
 ### Instalación, compilación y tests (requiere Node.js >= 22.5)
 
 ```bash
 npm install
 npm test
+npm link   # expone mcp2-server, mcp2-init, mcp2-connect y mcp2-embed globalmente
 ```
 
 *(Opcional: para habilitar embeddings neuronales locales en CPU sin LLM instala `npm install @huggingface/transformers`.)*
 
-### Empaquetado como paquete npm (`npm pack` / `npx`)
+### Conexión automática global (1 comando)
+
+Instala `mcp2-core` en la configuración global de los clientes detectados (sin fijar un único workspace, usando **MCP `roots`**, `workspace_root` o `cwd` de forma dinámica por proyecto):
 
 ```bash
-npm run build
-npm pack
+# Detectar clientes instalados (Claude Desktop, Claude Code, Cursor, VS Code/Copilot, OpenCode, Windsurf, Cline, Roo)
+mcp2-connect --scope global --harness auto
+
+# O elegir clientes concretos:
+mcp2-connect --scope global --harness claude-desktop,claude,cursor,copilot,opencode
 ```
 
-Una vez publicado (o enlazado con `npm link`), expone directamente los 3 binarios: `mcp2-server`, `mcp2-init` y `mcp2-embed`.
-
-### Auto-bootstrap para cualquier proyecto (`mcp2-init`)
-
-Genera automáticamente la memoria inicial del proyecto y los ficheros exactos del harness (`auto`, `claude`, `cursor`, `vscode`, `antigravity` o `all`):
+### Diagnóstico (`--doctor`) y snippets listos para copiar (`--print-config`)
 
 ```bash
-npx mcp2-init --workspace "C:/ruta/a/tu/proyecto" --harness auto
+mcp2-connect --doctor
+mcp2-connect --print-config
 ```
 
-### Modo local (`stdio` vía `node` o `npx`)
+### Configuración por proyecto (`--scope project`)
 
-```json
-{
-  "mcpServers": {
-    "mcp2-core": {
-      "command": "npx",
-      "args": ["-y", "mcp2-core"],
-      "env": {
-        "MCP2_DB_PATH": "C:/Users/Harvie/.mcp2-memory/knowledge.db",
-        "MCP2_DEFAULT_WORKSPACE": "${workspaceFolder}"
-      }
-    }
-  }
-}
+Genera reglas, hooks (`.mjs` en Claude Code) y config local dentro de un repositorio específico:
+
+```bash
+mcp2-init --workspace "C:/ruta/a/tu/proyecto" --harness auto
+# Usa --portable si vas a versionar .mcp.json / .vscode/mcp.json en git:
+mcp2-init --workspace "C:/ruta/a/tu/proyecto" --harness claude,cursor,copilot --portable
 ```
 
 ### Modo HTTP compartido (`streamable-http` / MCP 2.0 `2026-07-28`)
 
+Permite compartir una misma instancia HTTP local entre varios editores (incluye `/health`, CORS loopback y `--token` Bearer opcional):
+
 ```bash
-node dist/cli.js --transport streamable-http --host 127.0.0.1 --port 8765
+mcp2-server --transport streamable-http --host 127.0.0.1 --port 8765
+# Con token opcional:
+mcp2-server --transport streamable-http --host 127.0.0.1 --port 8765 --token mi-secreto
 ```
 
 ```json
 {
-  "mcpServers": {
+  "servers": {
     "mcp2-core": {
+      "type": "http",
       "url": "http://127.0.0.1:8765/mcp"
     }
   }
@@ -627,4 +630,4 @@ node dist/cli.js --transport streamable-http --host 127.0.0.1 --port 8765
 - [x] **Fase 1 — Esqueleto MCP v2 + `memory_engine`:** `@modelcontextprotocol/server@2.4.0`, `node:sqlite` WAL + triggers FTS5, `knowledge_links` y `search`/`execute`.
 - [x] **Fase 2 — `docs_engine` + `auto_capture`:** `doc.create` (Eta), `yaml.patch` (`yaml` AST preservando comentarios), `md.section`, `json.patch`, validación Ajv y captura pasiva hacia SQLite.
 - [x] **Fase 3 — Scripts de Embeddings sin LLM:** `scripts/embed_sync.mjs`, `scripts/embed_query.mjs`, proveedor `tfidf` / `@huggingface/transformers` y fusión híbrida RRF *lazy*.
-- [x] **Fase 4 — Auto-bootstrap por Harness, `MCP Skill`, npm & E2E:** `mcp2-init`, adaptadores Claude (hooks `.mjs`)/Cursor/VS Code/Antigravity, `loadSkills` (`io.modelcontextprotocol/skills`), empaquetado npm y tests E2E sobre `stdio` + `streamable-http`.
+- [x] **Fase 4 — Conectividad Universal MCP, `MCP Roots`, `Prompts`, npm & E2E:** Soporte multi-cliente (`claude-desktop`, `claude`, `cursor`, `vscode`/`copilot`, `opencode`, `windsurf`, `cline`, `roo`, `antigravity`), schemas compatibles sin `propertyNames`/`nullable`, `annotations`, `MCP roots` + modo global sin workspace (Claude Desktop), `--doctor` / `--print-config`, `/health` + Bearer token en `streamable-http`.

@@ -6,8 +6,15 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 import YAML from "yaml";
 
-import { deriveProjectId, isDirectCliRun, loadSettings } from "./config.js";
-import { applyHarnessConfigs } from "./harness_adapters.js";
+import { deriveProjectId, isDirectCliRun, isLikelySystemOrHomeDir, loadSettings } from "./config.js";
+import {
+  applyHarnessConfigs,
+  buildClientConfigSnippets,
+  inspectEnvironment,
+  type InstallScope,
+  type PlatformPathsEnv,
+  SUPPORTED_HARNESSES,
+} from "./harness_adapters.js";
 import { Database } from "./memory_engine/db.js";
 import { MemoryStore } from "./memory_engine/memory_store.js";
 
@@ -297,15 +304,24 @@ export function bootstrapWorkspace(opts: {
   serverPackageRoot: string;
   projectId?: string | null;
   harness?: string;
+  scope?: InstallScope;
+  portable?: boolean;
   npxPackage?: string | null;
   dryRun?: boolean;
+  platformEnv?: PlatformPathsEnv;
 }): Record<string, unknown> {
+  const scope: InstallScope = opts.scope === "global" ? "global" : "project";
+  const skipWorkspaceSeed =
+    scope === "global" && isLikelySystemOrHomeDir(opts.workspaceRoot) && !opts.projectId;
+
   const resolvedId = opts.projectId || deriveProjectId(opts.workspaceRoot);
-  const scan = scanWorkspaceStack(opts.workspaceRoot);
+  const scan = skipWorkspaceSeed
+    ? { stack: [] as string[] }
+    : scanWorkspaceStack(opts.workspaceRoot);
   let seededEntries: string[] = [];
   let finalId = resolvedId;
 
-  if (!opts.dryRun) {
+  if (!opts.dryRun && !skipWorkspaceSeed) {
     const seeded = ensureProjectBootstrapped(opts.db, opts.memory, opts.workspaceRoot, resolvedId);
     finalId = seeded.projectId;
     seededEntries = seeded.seededEntries;
@@ -317,15 +333,18 @@ export function bootstrapWorkspace(opts: {
     dbPath: opts.db.dbPath,
     projectId: finalId,
     harness: opts.harness ?? "auto",
+    scope,
+    portable: opts.portable ?? false,
     npxPackage: opts.npxPackage ?? null,
     dryRun: opts.dryRun ?? false,
+    platformEnv: opts.platformEnv,
   });
 
   return {
     ...harnessRes,
     op: "workspace.bootstrap",
     status: opts.dryRun ? "dry_run" : "ok",
-    project_id: finalId,
+    project_id: skipWorkspaceSeed ? null : finalId,
     stack: scan.stack,
     seeded_entries: seededEntries,
   };
@@ -338,9 +357,14 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     options: {
       workspace: { type: "string", default: settings.defaultWorkspace },
       harness: { type: "string", default: "auto" },
+      scope: { type: "string", default: "project" },
       "project-id": { type: "string" },
       db: { type: "string", default: settings.dbPath },
       "npx-package": { type: "string" },
+      url: { type: "string", default: "http://127.0.0.1:8765/mcp" },
+      portable: { type: "boolean", default: false },
+      "print-config": { type: "boolean", default: false },
+      doctor: { type: "boolean", default: false },
       "dry-run": { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
     },
@@ -348,12 +372,65 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
 
   if (values.help) {
     console.log(
-      "Usage: mcp2-init [--workspace <dir>] [--harness auto|claude|cursor|vscode|antigravity|all] [--project-id <id>] [--db <path>] [--npx-package <pkg>] [--dry-run]"
+      [
+        "Usage: mcp2-init [options]",
+        `  --harness <list>     auto | all | comma-separated (${SUPPORTED_HARNESSES.join(", ")})`,
+        "  --scope <scope>      project (default) | global",
+        "  --workspace <dir>    Target repository path (used for project scope)",
+        "  --db <path>          SQLite database path",
+        "  --portable           Use bare `node` instead of absolute node path",
+        "  --npx-package <pkg>  Emit `npx -y <pkg>` entries",
+        "  --print-config       Print client MCP config snippets without modifying files",
+        "  --doctor             Check Node version, SQLite DB, and client MCP configs",
+        "  --url <http-url>     HTTP endpoint shown in --print-config snippets",
+        "  --dry-run            Preview changes without writing files",
+      ].join("\n")
     );
     return 0;
   }
 
-  const db = new Database(String(values.db));
+  const dbPath = String(values.db);
+
+  if (values["print-config"]) {
+    const snippets = buildClientConfigSnippets({
+      serverPackageRoot: settings.packageRoot,
+      dbPath,
+      workspaceRoot: path.resolve(String(values.workspace)),
+      portable: Boolean(values.portable),
+      npxPackage: values["npx-package"] ?? settings.npxPackage,
+      httpUrl: String(values.url),
+    });
+    console.log(JSON.stringify(snippets, null, 2));
+    return 0;
+  }
+
+  if (values.doctor) {
+    const envReport = inspectEnvironment({
+      serverPackageRoot: settings.packageRoot,
+      dbPath,
+    });
+    let dbStats: Record<string, unknown> = { ok: false };
+    if (fs.existsSync(dbPath)) {
+      const roDb = new Database(dbPath);
+      try {
+        const projects = (roDb.conn.prepare("SELECT COUNT(*) AS c FROM projects").get() as { c: number }).c;
+        const memories = (
+          roDb.conn.prepare("SELECT COUNT(*) AS c FROM memory_entries WHERE status='active'").get() as { c: number }
+        ).c;
+        const knowledge = (roDb.conn.prepare("SELECT COUNT(*) AS c FROM code_knowledge").get() as { c: number }).c;
+        dbStats = { ok: true, projects, active_memories: memories, code_knowledge: knowledge };
+      } finally {
+        roDb.close();
+      }
+    }
+    console.log(JSON.stringify({ ...envReport, database_stats: dbStats }, null, 2));
+    return 0;
+  }
+
+  const rawScope = String(values.scope).trim().toLowerCase();
+  const scope: InstallScope = rawScope === "global" || rawScope === "user" ? "global" : "project";
+
+  const db = new Database(dbPath);
   try {
     const memory = new MemoryStore(db);
     const result = bootstrapWorkspace({
@@ -363,6 +440,8 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       serverPackageRoot: settings.packageRoot,
       projectId: values["project-id"] ?? null,
       harness: String(values.harness),
+      scope,
+      portable: Boolean(values.portable),
       npxPackage: values["npx-package"] ?? settings.npxPackage,
       dryRun: Boolean(values["dry-run"]),
     });

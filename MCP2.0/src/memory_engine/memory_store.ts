@@ -248,9 +248,15 @@ export class MemoryStore {
   getIndex(): Record<string, unknown> {
     const projects = (
       this.db.conn
-        .prepare("SELECT id, name, stack_json FROM projects ORDER BY updated_at DESC LIMIT 15")
-        .all() as Array<{ id: string; name: string; stack_json: string }>
-    ).map((r) => ({ id: r.id, name: r.name, stack: loadJsonList(r.stack_json) }));
+        .prepare("SELECT id, name, root_path, stack_json, updated_at FROM projects ORDER BY updated_at DESC LIMIT 20")
+        .all() as Array<{ id: string; name: string; root_path: string | null; stack_json: string; updated_at: string }>
+    ).map((r) => ({
+      id: r.id,
+      name: r.name,
+      root_path: r.root_path,
+      stack: loadJsonList(r.stack_json),
+      updated_at: r.updated_at,
+    }));
 
     const activeMemCounts: Record<string, number> = {};
     for (const r of this.db.conn
