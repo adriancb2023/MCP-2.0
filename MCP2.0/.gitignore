@@ -1,0 +1,8 @@
+node_modules/
+dist/
+dist-test/
+*.tgz
+*.db
+*.db-wal
+*.db-shm
+*.tsbuildinfo
