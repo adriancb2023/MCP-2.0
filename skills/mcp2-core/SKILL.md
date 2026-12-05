@@ -16,7 +16,14 @@ description: Token-saving YAML and Markdown workflow (.yaml/.yml and .md), Team 
    - Lee `memory://index` o ejecuta `search(target="all", detail_level="compact", limit=5)`.
    - Usa `detail_level="full"` o `include_links=true` para seguir `caused_by`, `solved_by`, `supersedes`, `enforced_by`.
 3. **Crea, sincroniza desde Figma, parchea y comparte el Sistema de Diseño o docs:**
-   - Para el equipo de diseño/desarrollo: usa `design_system.configure`, `design_system.upsert`, `design_system.sync_mcp` (cosecha directo desde Figma Desktop MCP `http://127.0.0.1:3845/mcp`), `design_system.export` (`design-system.yaml` / `.md`) y `design_system.import` (paquetes YAML, tokens Figma/W3C JSON, `.md` o HTTPS). Si el cliente ya tiene conectado el MCP remoto de Figma (OAuth), lee `get_variable_defs` / `get_design_context` y guarda los chunks en `mcp2-core`.
+   - Para el equipo de diseño/desarrollo: usa `design_system.configure`, `design_system.upsert`, `design_system.sync_mcp`, `design_system.export` (`design-system.yaml` / `.md`) y `design_system.import` (paquetes YAML, tokens Figma/W3C JSON, `.md` o HTTPS).
    - Para archivos del proyecto: usa `doc.create`, `md.section`, `yaml.patch` o `json.patch`.
-4. **Registra conocimiento, enlaces y reglas globales:**
+4. **Protocolo obligatorio: Sistema de Diseño (`mcp2-core` + MCP de Figma):**
+   - **A. Sincronizar desde Figma Desktop MCP (preferido por ahorro de tokens):** ejecuta `execute(ops=[{"op":"design_system.sync_mcp", "figma_url":"..."}])` para conectar directo a `http://127.0.0.1:3845/mcp` (sin volcar JSON gigante al chat). Si se repite más adelante sobre la misma URL/slug, re-sincroniza sin duplicar entradas.
+   - **B. Modo Agente Puente (cuando usas Figma MCP remoto `https://mcp.figma.com/mcp` con OAuth):**
+     1. Llama en el MCP de Figma a `get_variable_defs` (tokens/variables) y `get_design_context` (componentes/layout) del frame indicado.
+     2. Normaliza cada pieza y guárdala en `mcp2-core` con `design_system.configure` + `design_system.upsert` agrupando por categoría (`color`, `typography`, `spacing`, `component`, `pattern`, `accessibility`, `guideline`).
+     3. Incluye siempre `tokens`, reglas breves `dos`/`donts`, `tags` bilingües y `source_ref` con el enlace de Figma; **nunca** vuelques bloques JSX/HTML enormes sin filtrar ni valores hardcodeados inventados.
+   - **C. Al programar UI (equipo Dev):** lee primero `memory://design-system` y luego consulta `search(target="design_system", query="...", detail_level="full", include_links=true)`. Respeta tokens exactos, enlaza decisiones o excepciones con `memory.link` (`dsx_*` ↔ `mem_*` / `gr_*`) y, si Diseño comparte archivo, usa `design_system.export` / `design_system.import` (`design-system.yaml`).
+5. **Registra conocimiento, enlaces y reglas globales:**
    - Usa `memory.upsert`, `knowledge.record`, `memory.link` y `rule.upsert` con tags bilingües (ES/EN).

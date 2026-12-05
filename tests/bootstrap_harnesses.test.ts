@@ -139,6 +139,8 @@ test("bootstrap scans stack, seeds SQLite, and configures all harnesses in pure 
     const memMdc = fs.readFileSync(path.join(ws, ".cursor", "rules", "mcp2-memory.mdc"), "utf8");
     const docsMdc = fs.readFileSync(path.join(ws, ".cursor", "rules", "mcp2-docs.mdc"), "utf8");
     assert.ok(memMdc.includes("alwaysApply: true"));
+    assert.ok(memMdc.includes("design_system.sync_mcp"));
+    assert.ok(memMdc.includes("get_variable_defs"));
     assert.ok(docsMdc.includes('globs: "*.md, *.yaml, *.yml, *.json"'));
 
     // VS Code preserved existing entry under "servers"
@@ -149,8 +151,10 @@ test("bootstrap scans stack, seeds SQLite, and configures all harnesses in pure 
     assert.ok("mcp2-core" in vscodeMcp.servers);
 
     // Antigravity AGENTS.md & skill
-    assert.ok(fs.existsSync(path.join(ws, "AGENTS.md")));
-    assert.ok(fs.existsSync(path.join(ws, "skills", "mcp2-core", "SKILL.md")));
+    const agentsMd = fs.readFileSync(path.join(ws, "AGENTS.md"), "utf8");
+    assert.ok(agentsMd.includes("design_system"));
+    const copiedSkill = fs.readFileSync(path.join(ws, "skills", "mcp2-core", "SKILL.md"), "utf8");
+    assert.ok(copiedSkill.includes("Figma MCP"));
   } finally {
     db.close();
   }

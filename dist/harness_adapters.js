@@ -354,8 +354,12 @@ function rulesMarkdown(projectId, policy) {
         `- **Proyecto activo:** \`${projectId}\` (perfil: \`${policy.harness_profile}\`, formato: \`${policy.preferred_format ?? "yaml+md"}\`)\n` +
         "- **Reglas globales y esquema:** consulta `mcp2-core:search` (`target=\"rules\"` o `target=\"schema\"`) " +
         "o lee `memory://rules` y `memory://schema` al iniciar sesión.\n" +
-        "- **Antes de crear pantallas o componentes UI:** consulta el RAG del sistema de diseño " +
-        "(`mcp2-core:search` con `target=\"design_system\"` o lee `memory://design-system`).\n" +
+        "- **Antes de crear pantallas o componentes UI (Design System RAG):** consulta `memory://design-system` " +
+        "y `mcp2-core:search(target=\"design_system\", detail_level=\"full\")`. Usa los tokens, variantes y reglas `Do/Don't` devueltos " +
+        "sin inventar colores hexadecimales, tipografías ni espaciados fuera del RAG.\n" +
+        "- **Al importar o actualizar diseño desde Figma:** si hay Figma Desktop MCP (`http://127.0.0.1:3845/mcp`), ejecuta " +
+        "`design_system.sync_mcp`; si el cliente usa Figma MCP remoto (OAuth), lee `get_variable_defs` + `get_design_context` " +
+        "y guarda chunks limpios por categoría (`color`, `typography`, `spacing`, `component`, `accessibility`) vía `design_system.upsert` con `source_ref` al enlace de Figma.\n" +
         "- **Antes de diagnosticar errores o diseñar cambios:** consulta `mcp2-core:search` " +
         `(\`target="code_knowledge"\` o \`"memory"\`, \`project_id="${projectId}"\`).\n` +
         `- **Para crear o editar docs y configs (${allowedExts}):** usa ` +

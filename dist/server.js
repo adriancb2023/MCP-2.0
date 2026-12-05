@@ -796,6 +796,8 @@ export function createMcpServer(ctx) {
             prompts: {},
         },
         instructions: "Use `search` before debugging errors, scanning configs, or authoring docs from scratch. " +
+            "Before building UI, query `memory://design-system` or `search(target=\"design_system\", detail_level=\"full\")` " +
+            "(or sync from Figma via `design_system.sync_mcp` / Agente Puente `get_variable_defs` + `get_design_context` -> `design_system.upsert`). " +
             "Use `execute` (batch `ops[]`) for files (`doc.create`, `md.section`, `yaml.patch`, `json.patch`): " +
             "`mcp2-core` only writes `.yaml`/`.yml` and `.md` on disk (`.json`/`.mdc` inputs convert to `.yaml`). " +
             "Pass `workspace_root` if your client does not expose MCP roots.",

@@ -663,6 +663,51 @@ mcp2-design status
 
 > **Categorías RAG soportadas (`dsx_*`):** `foundation`, `color`, `typography`, `spacing`, `component`, `pattern`, `accessibility`, `guideline`, `content`, `iconography`, `other` (con alias automáticos en español e inglés y enlaces en `knowledge_links` hacia decisiones `mem_*` o reglas `gr_*`).
 
+#### Instrucciones rápidas y reglas listas para copiar (Figma MCP + `mcp2-core`)
+
+1. **Conecta `mcp2-core` y el MCP de Figma en tu cliente** (Cursor, Claude, OpenCode o Antigravity):
+   ```json
+   {
+     "mcpServers": {
+       "mcp2-core": {
+         "command": "mcp2-core",
+         "args": ["--transport", "stdio"]
+       },
+       "figma": {
+         "type": "http",
+         "url": "https://mcp.figma.com/mcp"
+       }
+     }
+   }
+   ```
+   *(Si usas **Figma Desktop**, la URL local de Figma es `http://127.0.0.1:3845/mcp` y no requiere añadir `figma` en el IDE para usar `mcp2-design sync-figma` o `design_system.sync_mcp`.)*
+
+2. **Qué pedirle al agente en el día a día:**
+   - **Diseño (cosechar desde Figma hacia el RAG):**
+     *"Sincroniza este frame de Figma (`https://www.figma.com/design/...?node-id=...`) en nuestro sistema de diseño de `mcp2-core`, dividiendo colores, tipografía, espaciado y componentes con sus reglas Do/Don't."*
+   - **Diseño (compartir versión estable con Dev):**
+     *"Exporta nuestro sistema de diseño de `mcp2-core` a `design-system.yaml`."* (o por consola `mcp2-design export design-system.yaml`).
+   - **Desarrollo (importar y consultar como RAG):**
+     `mcp2-design import design-system.yaml` — y al programar: *"Consulta el sistema de diseño en `mcp2-core` antes de crear este formulario y usa sus tokens y reglas exactos."*
+
+3. **Bloque de instrucciones para el agente** *(ya incluido en `skill://mcp2-core/SKILL.md` y en las reglas generadas por `mcp2-init`; puedes copiarlo también en tus Custom Instructions / Claude Project)*:
+
+````markdown
+## Protocolo obligatorio de Diseño (Figma MCP + mcp2-core RAG)
+
+1. **Al capturar o actualizar el Sistema de Diseño desde Figma:**
+   - Si Figma Desktop MCP (`http://127.0.0.1:3845/mcp`) está disponible, usa `mcp2-core:execute` con `op: "design_system.sync_mcp"` pasando `figma_url` / `node_id` (evita pasar JSON enorme por el chat).
+   - Si trabajas conectado al Figma MCP remoto (`https://mcp.figma.com/mcp` con OAuth), actúa como Agente Puente:
+     1) Llama primero a Figma `get_variable_defs` (tokens) y `get_design_context` (estructura/componentes).
+     2) Normaliza cada bloque y guárdalo en `mcp2-core` con `design_system.configure` + `design_system.upsert` en lotes separados por categoría (`color`, `typography`, `spacing`, `component`, `pattern`, `accessibility`, `guideline`).
+     3) Incluye siempre `tokens` limpios, reglas breves `dos` / `donts`, `tags` en español e inglés y `source_ref` con la URL de Figma. Nunca guardes dumps JSX completos ni inventes valores no confirmados.
+2. **Al diseñar o implementar UI en cualquier repositorio:**
+   - Lee `memory://design-system` al inicio si vas a tocar interfaz visual.
+   - Antes de crear componentes o estilos CSS/Tailwind, consulta `mcp2-core:search(target="design_system", query="...", detail_level="full", include_links=true)`.
+   - Usa estrictamente los tokens, variantes, estados de foco y restricciones `Do/Don't` devueltos por `mcp2-core`. Prohibido inventar colores hexadecimales, radios o espaciados fuera del RAG.
+   - Si existe una excepción aprobada en el proyecto, regístrala con `memory.upsert` y enlázala a la pieza del sistema (`dsx_*`) mediante `memory.link`.
+````
+
 ---
 
 ## 7. Sistema 3: Scripts desacoplados de Embeddings (opcional / lazy)
