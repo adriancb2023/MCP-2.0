@@ -133,7 +133,7 @@ export function normalizeDesignCategory(raw?: string | null): DesignSystemCatego
   return "other";
 }
 
-function guessCategoryFromText(text: string): DesignSystemCategory {
+export function guessDesignCategory(text: string): DesignSystemCategory {
   const lower = text.toLowerCase();
   if (/color|paleta|palette|brand|hex|contraste/.test(lower)) return "color";
   if (/tipograf|typography|font|fuente|heading|tamaño|scale/.test(lower)) return "typography";
@@ -162,7 +162,7 @@ function parseJsonObject(raw: unknown): Record<string, unknown> {
   }
 }
 
-function flattenTokenLeaves(
+export function flattenTokenLeaves(
   node: unknown,
   prefix = "",
   out: Record<string, unknown> = {}
@@ -247,6 +247,10 @@ export class DesignSystemStore {
   private readonly quickEmbedder = new TfidfHashEmbedder("tfidf-hash-512");
 
   constructor(private readonly db: Database) {}
+
+  runInTransaction<T>(fn: () => T): T {
+    return this.db.transaction(fn);
+  }
 
   configureSystem(input: DesignSystemConfigInput = {}): {
     id: string;
@@ -909,7 +913,7 @@ export class DesignSystemStore {
 
           const res = this.upsertEntry({
             systemSlug: sys.slug,
-            category: guessCategoryFromText(groupKey),
+            category: guessDesignCategory(groupKey),
             title: `Tokens: ${groupKey}`,
             summary: `${tokenEntries.length} tokens en ${groupKey} (${preview})`,
             content: fullLines,
@@ -984,7 +988,7 @@ export class DesignSystemStore {
 
         const res = this.upsertEntry({
           systemSlug: sys.slug,
-          category: guessCategoryFromText(`${sec.title} ${firstLine}`),
+          category: guessDesignCategory(`${sec.title} ${firstLine}`),
           title: sec.title,
           summary: firstLine.replace(/^[-*]\s+/, "").slice(0, 220),
           content: bodyText,

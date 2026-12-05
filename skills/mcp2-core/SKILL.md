@@ -15,8 +15,8 @@ description: Token-saving YAML and Markdown workflow (.yaml/.yml and .md), Team 
 2. **Consulta memoria y relaciones antes de investigar a ciegas:**
    - Lee `memory://index` o ejecuta `search(target="all", detail_level="compact", limit=5)`.
    - Usa `detail_level="full"` o `include_links=true` para seguir `caused_by`, `solved_by`, `supersedes`, `enforced_by`.
-3. **Crea, parchea y comparte el Sistema de Diseño o docs:**
-   - Para el equipo de diseño/desarrollo: usa `design_system.configure`, `design_system.upsert`, `design_system.export` (`design-system.yaml` / `.md`) y `design_system.import` (acepta paquetes YAML, tokens Figma/W3C JSON, guías `.md` o URLs HTTPS).
+3. **Crea, sincroniza desde Figma, parchea y comparte el Sistema de Diseño o docs:**
+   - Para el equipo de diseño/desarrollo: usa `design_system.configure`, `design_system.upsert`, `design_system.sync_mcp` (cosecha directo desde Figma Desktop MCP `http://127.0.0.1:3845/mcp`), `design_system.export` (`design-system.yaml` / `.md`) y `design_system.import` (paquetes YAML, tokens Figma/W3C JSON, `.md` o HTTPS). Si el cliente ya tiene conectado el MCP remoto de Figma (OAuth), lee `get_variable_defs` / `get_design_context` y guarda los chunks en `mcp2-core`.
    - Para archivos del proyecto: usa `doc.create`, `md.section`, `yaml.patch` o `json.patch`.
 4. **Registra conocimiento, enlaces y reglas globales:**
    - Usa `memory.upsert`, `knowledge.record`, `memory.link` y `rule.upsert` con tags bilingües (ES/EN).

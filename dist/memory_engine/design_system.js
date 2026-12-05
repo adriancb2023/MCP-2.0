@@ -88,7 +88,7 @@ export function normalizeDesignCategory(raw) {
     }
     return "other";
 }
-function guessCategoryFromText(text) {
+export function guessDesignCategory(text) {
     const lower = text.toLowerCase();
     if (/color|paleta|palette|brand|hex|contraste/.test(lower))
         return "color";
@@ -126,7 +126,7 @@ function parseJsonObject(raw) {
         return {};
     }
 }
-function flattenTokenLeaves(node, prefix = "", out = {}) {
+export function flattenTokenLeaves(node, prefix = "", out = {}) {
     if (!node || typeof node !== "object" || Array.isArray(node)) {
         if (prefix && node !== undefined && node !== null) {
             out[prefix] = node;
@@ -203,6 +203,9 @@ export class DesignSystemStore {
     quickEmbedder = new TfidfHashEmbedder("tfidf-hash-512");
     constructor(db) {
         this.db = db;
+    }
+    runInTransaction(fn) {
+        return this.db.transaction(fn);
     }
     configureSystem(input = {}) {
         const now = utcNow();
@@ -691,7 +694,7 @@ export class DesignSystemStore {
                     const fullLines = tokenEntries.map(([k, v]) => `- ${k}: ${String(v)}`).join("\n");
                     const res = this.upsertEntry({
                         systemSlug: sys.slug,
-                        category: guessCategoryFromText(groupKey),
+                        category: guessDesignCategory(groupKey),
                         title: `Tokens: ${groupKey}`,
                         summary: `${tokenEntries.length} tokens en ${groupKey} (${preview})`,
                         content: fullLines,
@@ -757,7 +760,7 @@ export class DesignSystemStore {
                     .find((l) => l && !l.startsWith("#")) ?? sec.title;
                 const res = this.upsertEntry({
                     systemSlug: sys.slug,
-                    category: guessCategoryFromText(`${sec.title} ${firstLine}`),
+                    category: guessDesignCategory(`${sec.title} ${firstLine}`),
                     title: sec.title,
                     summary: firstLine.replace(/^[-*]\s+/, "").slice(0, 220),
                     content: bodyText,

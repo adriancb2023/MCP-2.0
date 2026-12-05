@@ -11,7 +11,8 @@ import YAML from "yaml";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { toNodeHandler } from "@modelcontextprotocol/node";
-import { createMcpHandler } from "@modelcontextprotocol/server";
+import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
+import { z } from "zod";
 
 import { deriveProjectId, loadSettings } from "../src/config.js";
 import { createContext, createMcpServer } from "../src/server.js";
@@ -994,5 +995,151 @@ test("e2e stdio server supports Design System RAG across unbound Design mode and
     assert.ok(Array.isArray(devSearchPayload.hits[0]?.dos_donts?.do));
   } finally {
     await devClient.close();
+  }
+});
+
+test("e2e stdio server syncs Design System directly from an external Figma MCP endpoint via design_system.sync_mcp", async () => {
+  const dir = makeTempDir("mcp2-e2e-figma-sync-");
+  const dbPath = path.join(dir, "knowledge.db");
+
+  const makeMockFigmaServer = () => {
+    const srv = new McpServer({ name: "figma-mcp-e2e-mock", version: "1.0.0" });
+    srv.registerTool(
+      "get_variable_defs",
+      {
+        description: "Return design tokens for selected Figma node",
+        inputSchema: z.object({ nodeId: z.string().optional() }),
+      },
+      async (args) => ({
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              nodeId: args.nodeId ?? "1:1",
+              collections: [
+                {
+                  name: "Solstice DS",
+                  modes: {
+                    Light: {
+                      "color/accent/solid": "#EA580C",
+                      "typography/heading/font": "Manrope",
+                    },
+                  },
+                },
+              ],
+            }),
+          },
+        ],
+      })
+    );
+    srv.registerTool(
+      "get_design_context",
+      {
+        description: "Return Figma component layout context",
+        inputSchema: z.object({ nodeId: z.string().optional() }),
+      },
+      async (args) => ({
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              nodeId: args.nodeId ?? "1:1",
+              name: "BadgeStatus",
+              type: "COMPONENT",
+              styles: { borderRadius: "9999px", paddingInline: "10px" },
+              codeSnippet: '<span className="rounded-full px-2.5">Active</span>',
+            }),
+          },
+        ],
+      })
+    );
+    return srv;
+  };
+
+  const nodeHandler = toNodeHandler(createMcpHandler(() => makeMockFigmaServer()));
+  const figmaHttp = http.createServer((req, res) => {
+    void nodeHandler(req, res);
+  });
+  await new Promise<void>((resolve) => figmaHttp.listen(0, "127.0.0.1", resolve));
+
+  const addr = figmaHttp.address();
+  assert.ok(addr && typeof addr === "object");
+  const mockFigmaUrl = `http://127.0.0.1:${addr.port}/mcp`;
+
+  const settings = loadSettings({ dbPath });
+  const cliJs = path.join(settings.packageRoot, "dist", "cli.js");
+  const client = new Client({ name: "e2e-figma-client", version: "0.1.0" });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [cliJs, "--transport", "stdio", "--db", dbPath],
+    cwd: os.homedir(),
+  });
+
+  await client.connect(transport);
+  try {
+    // 1. Prompt /design-system mode="sync-figma" explains both Figma Desktop sync & Agente Puente
+    const promptRes = await client.getPrompt({
+      name: "design-system",
+      arguments: {
+        mode: "sync-figma",
+        topic: "https://www.figma.com/design/SOL123/Solstice-UI?node-id=45-67",
+      },
+    });
+    const promptText = String((promptRes.messages[0]?.content as { text?: string }).text);
+    assert.ok(promptText.includes("design_system.sync_mcp"));
+    assert.ok(promptText.includes("get_variable_defs"));
+
+    // 2. Dry-run followed by live design_system.sync_mcp
+    const syncRes = await client.callTool({
+      name: "execute",
+      arguments: {
+        ops: [
+          {
+            op: "design_system.sync_mcp",
+            mcp_url: mockFigmaUrl,
+            figma_url: "https://www.figma.com/design/SOL123/Solstice-UI?node-id=45-67",
+            system_slug: "solstice-ui",
+          },
+        ],
+      },
+    });
+    assert.notEqual(syncRes.isError, true);
+    const syncPayload = JSON.parse(String((syncRes.content[0] as { text?: string }).text)) as {
+      results: Array<{
+        op: string;
+        status: string;
+        node_id: string;
+        system_slug: string;
+        created: number;
+      }>;
+    };
+    assert.equal(syncPayload.results[0]?.op, "design_system.sync_mcp");
+    assert.equal(syncPayload.results[0]?.status, "ok");
+    assert.equal(syncPayload.results[0]?.node_id, "45:67");
+    assert.equal(syncPayload.results[0]?.system_slug, "solstice-ui");
+    assert.ok((syncPayload.results[0]?.created ?? 0) >= 3);
+
+    // 3. Query synced Figma knowledge offline from local RAG
+    const ragRes = await client.callTool({
+      name: "search",
+      arguments: {
+        target: "design_system",
+        query: "BadgeStatus Manrope #EA580C",
+        detail_level: "full",
+        limit: 5,
+      },
+    });
+    const ragPayload = JSON.parse(String((ragRes.content[0] as { text?: string }).text)) as {
+      hits: Array<{ title: string; source_ref?: string; tokens?: Record<string, unknown> }>;
+    };
+    assert.ok(ragPayload.hits.some((h) => h.title === "BadgeStatus"));
+    assert.ok(
+      ragPayload.hits.some(
+        (h) => h.source_ref?.startsWith("https://www.figma.com/design/SOL123/Solstice-UI")
+      )
+    );
+  } finally {
+    await client.close();
+    await new Promise<void>((resolve) => figmaHttp.close(() => resolve()));
   }
 });

@@ -8,26 +8,36 @@ import { parseArgs } from "node:util";
 import { isDirectCliRun, loadSettings } from "./config.js";
 import { Database } from "./memory_engine/db.js";
 import { DesignSystemStore } from "./memory_engine/design_system.js";
-import { atomicWriteText } from "./security.js";
+import {
+  DEFAULT_FIGMA_DESKTOP_MCP_URL,
+  syncDesignSystemFromMcp,
+} from "./memory_engine/figma_mcp_sync.js";
+import { assertHttpsOrLoopbackUrl, atomicWriteText } from "./security.js";
 
 function printHelp(): void {
   console.log(
     [
-      "Usage: mcp2-design <status|export|import> [file-or-url] [options]",
+      "Usage: mcp2-design <status|export|import|sync-figma> [file-or-url] [options]",
       "",
       "Commands:",
-      "  status                 Show loaded design systems and RAG categories",
-      "  export [path]          Export design system pack (.yaml or .md, default: design-system.yaml)",
-      "  import <file|url>      Import design-system.yaml, Figma/W3C tokens .json, or .md guide (local path or HTTPS URL)",
+      "  status                    Show loaded design systems and RAG categories",
+      "  export [path]             Export design system pack (.yaml or .md, default: design-system.yaml)",
+      "  import <file|url>         Import design-system.yaml, Figma/W3C tokens .json, or .md guide (local path or HTTPS URL)",
+      `  sync-figma [figma-url]    Connect to Figma Desktop MCP (${DEFAULT_FIGMA_DESKTOP_MCP_URL}) or compatible endpoint and ingest tokens/components`,
       "",
       "Options:",
-      "  --db <path>            SQLite DB path (defaults to ~/.mcp2-memory/knowledge.db)",
-      "  --system <slug>        Target design system slug (default: active/default)",
-      "  --name <name>          Override system name on import",
-      "  --version <ver>        Override system version on import",
-      "  --team <team>          Override owner team name on import",
-      "  --fmt <yaml|md>        Export format override",
-      "  -h, --help             Show this help message",
+      "  --db <path>               SQLite DB path (defaults to ~/.mcp2-memory/knowledge.db)",
+      "  --system <slug>           Target design system slug (default: active/default)",
+      "  --name <name>             Override system name on import/sync",
+      "  --version <ver>           Override system version on import/sync",
+      "  --team <team>             Override owner team name on import/sync",
+      "  --fmt <yaml|md>           Export format override",
+      `  --mcp-url <url>           Figma MCP endpoint URL (default: ${DEFAULT_FIGMA_DESKTOP_MCP_URL})`,
+      "  --figma-url <url>         Figma design URL (with optional ?node-id=XX-YY)",
+      "  --node-id <id>            Target Figma node id (e.g. 12:34)",
+      "  --tools <csv>             Comma-separated remote MCP tools (default: get_variable_defs,get_design_context)",
+      "  --token <bearer>          Optional Bearer token for remote HTTPS MCP endpoints",
+      "  -h, --help                Show this help message",
     ].join("\n")
   );
 }
@@ -43,6 +53,11 @@ export async function designCliMain(argv: string[] = process.argv.slice(2)): Pro
       version: { type: "string" },
       team: { type: "string" },
       fmt: { type: "string" },
+      "mcp-url": { type: "string" },
+      "figma-url": { type: "string" },
+      "node-id": { type: "string" },
+      tools: { type: "string" },
+      token: { type: "string" },
       help: { type: "boolean", short: "h", default: false },
     },
   });
@@ -102,13 +117,7 @@ export async function designCliMain(argv: string[] = process.argv.slice(2)): Pro
       let rawText: string;
       let sourceName: string;
       if (/^https?:\/\//i.test(source)) {
-        const parsed = new URL(source);
-        const isLoopback = ["127.0.0.1", "localhost", "[::1]"].includes(
-          parsed.hostname.toLowerCase()
-        );
-        if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopback)) {
-          throw new Error("Remote import URL must use HTTPS (or loopback HTTP for local testing).");
-        }
+        const parsed = assertHttpsOrLoopbackUrl(source, "Remote import URL");
         const resp = await fetch(parsed.href, { signal: AbortSignal.timeout(15_000) });
         if (!resp.ok) {
           throw new Error(`Failed to fetch ${parsed.href}: HTTP ${resp.status}`);
@@ -135,7 +144,31 @@ export async function designCliMain(argv: string[] = process.argv.slice(2)): Pro
       return 0;
     }
 
-    throw new Error(`Unknown command ${JSON.stringify(cmd)}. Use status, export, or import.`);
+    if (cmd === "sync-figma" || cmd === "sync") {
+      const toolsList = values.tools
+        ? values.tools
+            .split(",")
+            .map((t) => t.trim())
+            .filter(Boolean)
+        : null;
+      const syncRes = await syncDesignSystemFromMcp(store, {
+        mcpUrl: values["mcp-url"] ?? null,
+        figmaUrl: values["figma-url"] ?? positionals[1] ?? null,
+        nodeId: values["node-id"] ?? null,
+        tools: toolsList,
+        authToken: values.token ?? null,
+        systemSlug: values.system ?? null,
+        name: values.name ?? null,
+        version: values.version ?? null,
+        ownerTeam: values.team ?? null,
+      });
+      console.log(JSON.stringify({ status: "ok", op: "sync-figma", ...syncRes }, null, 2));
+      return 0;
+    }
+
+    throw new Error(
+      `Unknown command ${JSON.stringify(cmd)}. Use status, export, import, or sync-figma.`
+    );
   } finally {
     db.close();
   }

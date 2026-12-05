@@ -7,3 +7,5 @@ export declare function summarizeDiff(before: string, after: string): {
     total_lines: number;
     bytes: number;
 };
+/** Validate remote URL allowing HTTPS anywhere or HTTP only on loopback interfaces. */
+export declare function assertHttpsOrLoopbackUrl(rawUrl: string, label?: string): URL;

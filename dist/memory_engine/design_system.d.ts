@@ -32,12 +32,15 @@ export interface UpsertDesignEntryInput {
     status?: "active" | "deprecated";
 }
 export declare function normalizeDesignCategory(raw?: string | null): DesignSystemCategory;
+export declare function guessDesignCategory(text: string): DesignSystemCategory;
+export declare function flattenTokenLeaves(node: unknown, prefix?: string, out?: Record<string, unknown>): Record<string, unknown>;
 export declare function canonicalDesignSystemText(row: DbRow): string;
 export declare function formatDesignEntryRow(row: DbRow, detailLevel?: "compact" | "full"): Record<string, unknown>;
 export declare class DesignSystemStore {
     private readonly db;
     private readonly quickEmbedder;
     constructor(db: Database);
+    runInTransaction<T>(fn: () => T): T;
     configureSystem(input?: DesignSystemConfigInput): {
         id: string;
         slug: string;

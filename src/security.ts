@@ -65,3 +65,15 @@ export function summarizeDiff(before: string, after: string): {
     bytes: Buffer.byteLength(after, "utf8"),
   };
 }
+
+/** Validate remote URL allowing HTTPS anywhere or HTTP only on loopback interfaces. */
+export function assertHttpsOrLoopbackUrl(rawUrl: string, label = "Remote URL"): URL {
+  const parsed = new URL(rawUrl.trim());
+  const isLoopback = ["127.0.0.1", "localhost", "[::1]"].includes(
+    parsed.hostname.toLowerCase()
+  );
+  if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopback)) {
+    throw new Error(`${label} must use HTTPS (or loopback HTTP for local endpoints).`);
+  }
+  return parsed;
+}

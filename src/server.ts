@@ -40,11 +40,12 @@ import { Database } from "./memory_engine/db.js";
 import { DesignSystemStore } from "./memory_engine/design_system.js";
 import { countPendingEmbeddings, queryVectorsLazily } from "./memory_engine/embedders.js";
 import { MemoryExporter } from "./memory_engine/exporter.js";
+import { syncDesignSystemFromMcp } from "./memory_engine/figma_mcp_sync.js";
 import { HybridSearchEngine } from "./memory_engine/hybrid_search.js";
 import { GlobalRulesStore } from "./memory_engine/global_rules.js";
 import { MemoryStore } from "./memory_engine/memory_store.js";
 import { describeKnowledgeSchema } from "./memory_engine/schema_info.js";
-import { atomicWriteText, resolveSafePath } from "./security.js";
+import { assertHttpsOrLoopbackUrl, atomicWriteText, resolveSafePath } from "./security.js";
 
 export const CAPABILITIES_CATALOG: Array<{ op: string; args: string }> = [
   { op: "doc.create", args: "template? | content?, path (.yaml|.yml|.md; .json/.mdc -> .yaml), vars?, overwrite?" },
@@ -78,6 +79,10 @@ export const CAPABILITIES_CATALOG: Array<{ op: string; args: string }> = [
   {
     op: "design_system.export",
     args: "path? (default design-system.yaml), fmt? (yaml|md), system_slug?",
+  },
+  {
+    op: "design_system.sync_mcp",
+    args: "mcp_url? (default http://127.0.0.1:3845/mcp), figma_url?, node_id?, tools? ([get_variable_defs,get_design_context]), tool_args?, auth_token?, system_slug?, name?, version?, owner_team?",
   },
   { op: "design_system.delete", args: "id | system_slug" },
   {
@@ -721,13 +726,7 @@ async function runOp(
         rawText = JSON.stringify(item.content);
         if (!sourceName) sourceName = "inline.json";
       } else if (typeof item.url === "string" && item.url.trim()) {
-        const parsedUrl = new URL(item.url.trim());
-        const isLoopback = ["127.0.0.1", "localhost", "[::1]"].includes(
-          parsedUrl.hostname.toLowerCase()
-        );
-        if (parsedUrl.protocol !== "https:" && !(parsedUrl.protocol === "http:" && isLoopback)) {
-          throw new Error("design_system.import `url` only supports HTTPS URLs (or loopback HTTP for local testing).");
-        }
+        const parsedUrl = assertHttpsOrLoopbackUrl(item.url, "design_system.import `url`");
         const resp = await fetch(parsedUrl.href, { signal: AbortSignal.timeout(15_000) });
         if (!resp.ok) {
           throw new Error(`Failed to fetch ${parsedUrl.href}: HTTP ${resp.status}`);
@@ -808,6 +807,43 @@ async function runOp(
         entries_count: bundle.entries_count,
         bytes: Buffer.byteLength(bundle.content, "utf8"),
       };
+    }
+
+    case "design_system.sync_mcp": {
+      if (dryRun) {
+        return {
+          op: "design_system.sync_mcp",
+          status: "dry_run",
+          mcp_url: (item.mcp_url as string | undefined) ?? "http://127.0.0.1:3845/mcp",
+          figma_url: (item.figma_url as string | undefined) ?? null,
+          node_id: (item.node_id as string | undefined) ?? null,
+        };
+      }
+      const toolsList = Array.isArray(item.tools)
+        ? item.tools.map((t) => String(t))
+        : typeof item.tools === "string"
+          ? item.tools
+              .split(",")
+              .map((t) => t.trim())
+              .filter(Boolean)
+          : null;
+      const syncRes = await syncDesignSystemFromMcp(ctx.designSystem, {
+        mcpUrl: (item.mcp_url as string | undefined) ?? null,
+        figmaUrl: (item.figma_url as string | undefined) ?? null,
+        nodeId: (item.node_id as string | undefined) ?? null,
+        tools: toolsList,
+        toolArgs:
+          item.tool_args && typeof item.tool_args === "object" && !Array.isArray(item.tool_args)
+            ? (item.tool_args as Record<string, unknown>)
+            : null,
+        authToken: (item.auth_token as string | undefined) ?? null,
+        systemSlug:
+          (item.system_slug as string | undefined) ?? (item.slug as string | undefined) ?? null,
+        name: (item.name as string | undefined) ?? null,
+        version: (item.version as string | undefined) ?? null,
+        ownerTeam: (item.owner_team as string | undefined) ?? null,
+      });
+      return { op: "design_system.sync_mcp", status: "ok", ...syncRes };
     }
 
     case "design_system.delete": {
@@ -1294,7 +1330,7 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
                   "doc.create | yaml.patch | md.section | json.patch | memory.upsert | " +
                     "memory.supersede | memory.link | knowledge.record | knowledge.bump | " +
                     "rule.upsert | rule.toggle | rule.delete | " +
-                    "design_system.configure | design_system.upsert | design_system.import | design_system.export | design_system.delete | " +
+                    "design_system.configure | design_system.upsert | design_system.import | design_system.export | design_system.sync_mcp | design_system.delete | " +
                     "memory.export_docs | workspace.configure | workspace.bootstrap | knowledge.reindex_embeddings"
                 ),
             })
@@ -1634,30 +1670,46 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
   server.registerPrompt(
     "design-system",
     {
-      title: "Capture, Query, or Share Team Design System",
-      description: "Interactive guide for designers & devs to save, query (RAG), export, or import a team Design System.",
+      title: "Capture, Query, Sync Figma, or Share Team Design System",
+      description:
+        "Interactive guide for designers & devs to save, sync from Figma MCP, query (RAG), export, or import a team Design System.",
       argsSchema: {
         mode: z.string().optional(),
         topic: z.string().optional(),
       },
     },
-    async ({ mode, topic }) => ({
-      messages: [
-        {
-          role: "user",
-          content: {
-            type: "text",
-            text:
-              mode?.toLowerCase() === "import"
-                ? `Importa este sistema de diseño en mcp2-core usando execute(ops=[{"op":"design_system.import", ...}]) (soporta design-system.yaml, Figma/W3C tokens JSON o guía Markdown)${topic ? ` desde "${topic}"` : ""}.`
-                : mode?.toLowerCase() === "export"
-                  ? `Exporta el sistema de diseño activo de mcp2-core con execute(ops=[{"op":"design_system.export", "path": "design-system.yaml"}]) para poder enviarlo al equipo de desarrollo.`
-                  : `Guíame paso a paso en lenguaje sencillo (sin tecnicismos) para guardar o consultar nuestro sistema de diseño en mcp2-core${topic ? ` sobre "${topic}"` : ""}. ` +
-                    `Lee memory://design-system o search(target="design_system") primero; si vamos a guardar piezas nuevas, hazme preguntas simples (colores, tipografía, espaciado, botones/componentes, reglas) y guarda cada bloque como chunk RAG con design_system.upsert.`,
+    async ({ mode, topic }) => {
+      const m = (mode ?? "").trim().toLowerCase();
+      let promptText: string;
+      if (m === "sync-figma" || m === "figma") {
+        promptText =
+          `Sincroniza el sistema de diseño desde Figma hacia el RAG de mcp2-core` +
+          (topic ? ` (${topic})` : "") +
+          `. Si el usuario tiene Figma Desktop MCP local activo (por defecto http://127.0.0.1:3845/mcp), llama directo a ` +
+          `execute(ops=[{"op":"design_system.sync_mcp", "mcp_url": "http://127.0.0.1:3845/mcp"${topic ? `, "figma_url": ${JSON.stringify(topic)}` : ""}}]). ` +
+          `Si el usuario está autenticado contra el Figma MCP remoto oficial (https://mcp.figma.com/mcp con OAuth) en este cliente, actúa como Agente Puente: ` +
+          `consulta primero las tools de Figma (get_variable_defs y get_design_context) sobre la selección o URL indicada y guarda cada grupo de tokens, componente y regla Do/Don't en mcp2-core con design_system.configure + design_system.upsert (manteniendo source_ref con la URL de Figma).`;
+      } else if (m === "import") {
+        promptText = `Importa este sistema de diseño en mcp2-core usando execute(ops=[{"op":"design_system.import", ...}]) (soporta design-system.yaml, Figma/W3C tokens JSON o guía Markdown)${topic ? ` desde "${topic}"` : ""}.`;
+      } else if (m === "export") {
+        promptText = `Exporta el sistema de diseño activo de mcp2-core con execute(ops=[{"op":"design_system.export", "path": "design-system.yaml"}]) para poder enviarlo al equipo de desarrollo.`;
+      } else {
+        promptText =
+          `Guíame paso a paso en lenguaje sencillo (sin tecnicismos) para guardar, sincronizar desde Figma o consultar nuestro sistema de diseño en mcp2-core${topic ? ` sobre "${topic}"` : ""}. ` +
+          `Lee memory://design-system o search(target="design_system") primero; si quieren traerlo desde Figma, usa design_system.sync_mcp (Figma Desktop MCP) o lee el MCP de Figma conectado en este cliente (get_variable_defs / get_design_context) y guárdalo con design_system.upsert; si es captura guiada, hazme preguntas simples (colores, tipografía, espaciado, botones/componentes, reglas) y guarda cada bloque como chunk RAG con design_system.upsert.`;
+      }
+      return {
+        messages: [
+          {
+            role: "user",
+            content: {
+              type: "text",
+              text: promptText,
+            },
           },
-        },
-      ],
-    })
+        ],
+      };
+    }
   );
 
   return server;

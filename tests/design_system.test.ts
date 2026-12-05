@@ -7,11 +7,18 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, test } from "node:test";
+import { toNodeHandler } from "@modelcontextprotocol/node";
+import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
+import { z } from "zod";
 
 import { loadSettings } from "../src/config.js";
 import { designCliMain } from "../src/design_cli.js";
 import { Database, SCHEMA_VERSION } from "../src/memory_engine/db.js";
 import { DesignSystemStore } from "../src/memory_engine/design_system.js";
+import {
+  parseFigmaTarget,
+  syncDesignSystemFromMcp,
+} from "../src/memory_engine/figma_mcp_sync.js";
 import { describeKnowledgeSchema } from "../src/memory_engine/schema_info.js";
 import { createContext } from "../src/server.js";
 
@@ -411,7 +418,7 @@ test("mcp2-design CLI handles --help, file/URL import, status, and Markdown expo
 
   const helpRun = await captureLogs(() => designCliMain(["--help"]));
   assert.equal(helpRun.code, 0);
-  assert.ok(helpRun.out.includes("mcp2-design <status|export|import>"));
+  assert.ok(helpRun.out.includes("mcp2-design <status|export|import|sync-figma>"));
 
   const fileImport = await captureLogs(() =>
     designCliMain(["import", tokensPath, "--db", dbPath, "--system", "cli-ui", "--name", "CLI UI"])
@@ -483,4 +490,201 @@ test("mcp2-design CLI handles --help, file/URL import, status, and Markdown expo
   const exportedMd = fs.readFileSync(outMdPath, "utf8");
   assert.ok(exportedMd.includes("# Remote UI System (v1.4.0)"));
   assert.ok(exportedMd.includes("Foco de Teclado Global"));
+});
+
+test("syncDesignSystemFromMcp connects to Figma MCP HTTP endpoint, handles dedup re-sync, OAuth errors, and CLI sync-figma", async () => {
+  // 1. parseFigmaTarget helper
+  const parsedTarget = parseFigmaTarget(
+    "https://www.figma.com/design/FIG99ABC/Aurora-Design-System?node-id=12-34"
+  );
+  assert.equal(parsedTarget.fileKey, "FIG99ABC");
+  assert.equal(parsedTarget.fileTitle, "Aurora Design System");
+  assert.equal(parsedTarget.nodeId, "12:34");
+
+  const capturedCalls: Array<{ tool: string; nodeId?: string; auth?: string }> = [];
+  const createMockFigmaMcp = () => {
+    const srv = new McpServer({ name: "figma-desktop-mock", version: "1.0.0" });
+    srv.registerTool(
+      "get_variable_defs",
+      {
+        description: "Mock Figma get_variable_defs",
+        inputSchema: z.object({ nodeId: z.string().optional() }),
+      },
+      async (args) => {
+        capturedCalls.push({ tool: "get_variable_defs", nodeId: args.nodeId });
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                nodeId: args.nodeId ?? "0:1",
+                collections: [
+                  {
+                    name: "Aurora Core",
+                    modes: {
+                      Default: {
+                        "color/brand/primary": "#6D28D9",
+                        "color/surface/base": "#FFFFFF",
+                        "spacing/md": "16px",
+                      },
+                    },
+                  },
+                ],
+                usedVariables: [
+                  {
+                    type: "FLOAT",
+                    field: "cornerRadius",
+                    name: "radius/button",
+                    resolvedValue: "10px",
+                  },
+                ],
+              }),
+            },
+          ],
+        };
+      }
+    );
+
+    srv.registerTool(
+      "get_design_context",
+      {
+        description: "Mock Figma get_design_context",
+        inputSchema: z.object({ nodeId: z.string().optional() }),
+      },
+      async (args) => {
+        capturedCalls.push({ tool: "get_design_context", nodeId: args.nodeId });
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                nodeId: args.nodeId ?? "0:1",
+                name: "PrimaryButton",
+                type: "COMPONENT",
+                layout: { display: "flex", gap: 8, padding: { left: 16, right: 16 } },
+                styles: { backgroundColor: "var(--color-brand-primary)", borderRadius: "10px" },
+                codeSnippet:
+                  '<button className="rounded-[10px] bg-[var(--color-brand-primary)]">Continuar</button>',
+              }),
+            },
+          ],
+        };
+      }
+    );
+    return srv;
+  };
+
+  const nodeHandler = toNodeHandler(createMcpHandler(() => createMockFigmaMcp()));
+  const httpServer = http.createServer((req, res) => {
+    if (req.url?.startsWith("/oauth-required")) {
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "unauthorized" }));
+      return;
+    }
+    void nodeHandler(req, res);
+  });
+  await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
+
+  const dir = makeTempDir("mcp2-figma-sync-");
+  try {
+    const addr = httpServer.address();
+    assert.ok(addr && typeof addr === "object");
+    const figmaMcpUrl = `http://127.0.0.1:${addr.port}/mcp`;
+    const figmaFileUrl =
+      "https://www.figma.com/design/FIG99ABC/Aurora-Design-System?node-id=12-34";
+
+    const ctx = await createContext(loadSettings({ dbPath: path.join(dir, "sync.db") }));
+    try {
+      // Reject non-loopback plain HTTP endpoints
+      await assert.rejects(
+        () =>
+          syncDesignSystemFromMcp(ctx.designSystem, {
+            mcpUrl: "http://evil-remote.example.com/mcp",
+          }),
+        /HTTPS \(or loopback HTTP/
+      );
+
+      // Helpful OAuth / Agente Puente error when remote returns 401
+      await assert.rejects(
+        () =>
+          syncDesignSystemFromMcp(ctx.designSystem, {
+            mcpUrl: `http://127.0.0.1:${addr.port}/oauth-required`,
+          }),
+        /Agente Puente|OAuth|401/i
+      );
+
+      // Sync from mock Figma MCP
+      const firstSync = await syncDesignSystemFromMcp(ctx.designSystem, {
+        mcpUrl: figmaMcpUrl,
+        figmaUrl: figmaFileUrl,
+        ownerTeam: "Design Platform",
+      });
+      assert.equal(firstSync.node_id, "12:34");
+      assert.equal(firstSync.file_key, "FIG99ABC");
+      assert.equal(firstSync.system_name, "Aurora Design System");
+      assert.deepEqual(firstSync.tools_called, ["get_variable_defs", "get_design_context"]);
+      assert.ok(firstSync.created >= 4);
+      assert.equal(firstSync.updated, 0);
+      assert.ok(capturedCalls.every((c) => c.nodeId === "12:34"));
+
+      // RAG query retrieves synced Figma tokens and component context cleanly
+      const ragSearch = ctx.searchEngine.search({
+        target: "design_system",
+        query: "PrimaryButton #6D28D9",
+        detailLevel: "full",
+        limit: 5,
+      });
+      assert.ok(ragSearch.hits.some((h) => h.title === "PrimaryButton"));
+      const colorHit = ragSearch.hits.find((h) => h.category === "color") as
+        | { tokens?: Record<string, unknown>; source_ref?: string }
+        | undefined;
+      assert.equal(colorHit?.tokens?.["color/brand/primary"], "#6D28D9");
+      assert.equal(colorHit?.source_ref, figmaFileUrl);
+
+      // Re-sync deduplicates cleanly (updated > 0, created === 0)
+      const secondSync = await syncDesignSystemFromMcp(ctx.designSystem, {
+        mcpUrl: figmaMcpUrl,
+        figmaUrl: figmaFileUrl,
+        systemSlug: firstSync.system_slug,
+      });
+      assert.equal(secondSync.created, 0);
+      assert.ok(secondSync.updated >= 4);
+    } finally {
+      ctx.db.close();
+    }
+
+    // Also test CLI `mcp2-design sync-figma` end-to-end into a fresh DB
+    const cliDb = path.join(dir, "cli_figma.db");
+    const logs: string[] = [];
+    const origLog = console.log;
+    console.log = (...args: unknown[]) => logs.push(args.map((a) => String(a)).join(" "));
+    try {
+      const code = await designCliMain([
+        "sync-figma",
+        figmaFileUrl,
+        "--mcp-url",
+        figmaMcpUrl,
+        "--db",
+        cliDb,
+        "--system",
+        "aurora-cli",
+      ]);
+      assert.equal(code, 0);
+    } finally {
+      console.log = origLog;
+    }
+
+    const cliJson = JSON.parse(logs.join("\n")) as {
+      status: string;
+      op: string;
+      system_slug: string;
+      created: number;
+    };
+    assert.equal(cliJson.status, "ok");
+    assert.equal(cliJson.op, "sync-figma");
+    assert.equal(cliJson.system_slug, "aurora-cli");
+    assert.ok(cliJson.created >= 4);
+  } finally {
+    await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+  }
 });

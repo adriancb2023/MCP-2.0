@@ -618,9 +618,15 @@ flowchart LR
     DEVDB -->|"search(target='design_system', query='botón primario')"| AGENT["Agente de Código (solo recibe los tokens y reglas exactos)"]
 ```
 
-#### Para el equipo de Diseño (crear y exportar sin tecnicismos)
-1. Abre tu cliente MCP conectado (p. ej. Claude Desktop) y lanza el prompt **`/design-system`** (o pídele al agente: *"Guíame para guardar nuestro sistema de diseño en mcp2-core"*).
-2. El agente hará preguntas sencillas bloque a bloque (**colores, tipografía, espaciado, botones/componentes, accesibilidad y Do/Don't**) y guardará cada pieza como un chunk RAG mediante `design_system.configure` + `design_system.upsert` (o importará directamente un archivo de **Figma / W3C Design Tokens JSON** con `$value` o una guía **Markdown `.md`** con `design_system.import`).
+#### Para el equipo de Diseño (crear, sincronizar desde Figma y exportar)
+1. **Conectar directamente con Figma Desktop MCP (sin pasar tokens enormes por el chat):** abre el archivo en Figma Desktop con el servidor MCP local activo (`http://127.0.0.1:3845/mcp`) y sincroniza vía CLI o vía MCP:
+   ```bash
+   mcp2-design sync-figma "https://www.figma.com/design/TU_FILE_KEY/Design-System?node-id=12-34"
+   # O sincroniza directamente la selección activa en Figma Desktop:
+   mcp2-design sync-figma
+   ```
+   *(Desde cualquier cliente MCP puedes pedirlo igual y el agente llamará a `execute(ops=[{"op":"design_system.sync_mcp", ...}])`. Si usas el **Figma MCP remoto con OAuth** `https://mcp.figma.com/mcp`, usa el prompt **`/design-system`** con `mode="sync-figma"` para que tu cliente autentique Figma y el agente guarde los tokens/componentes en `mcp2-core` como Agente Puente).*
+2. **Captura manual guiada o archivos:** lanza **`/design-system`** para que el agente haga preguntas simples (**colores, tipografía, espaciado, botones/componentes, accesibilidad y Do/Don't**) y los guarde con `design_system.configure` + `design_system.upsert`, o importa un archivo de **Figma / W3C Design Tokens JSON** (`$value`) o **Markdown `.md`** con `design_system.import`.
 3. Cuando terminen, exportan un único archivo portable para enviarlo al equipo de desarrollo (por chat, Git, Notion o URL HTTPS):
 
 ```bash
@@ -682,7 +688,7 @@ MCP-2.0/
 ├── dist/                          # Compilado listo para npx / pnpm dlx / tarball GitHub (LF)
 ├── src/
 │   ├── cli.ts                     # Binarios `mcp2-core` / `mcp2-server` (stdio y streamable-http)
-│   ├── design_cli.ts              # Binario `mcp2-design` (status, export .yaml/.md, import file/HTTPS/JSON/MD)
+│   ├── design_cli.ts              # Binario `mcp2-design` (status, export .yaml/.md, import, sync-figma)
 │   ├── server.ts                  # McpServer (v2): search, execute, resources, prompts, skills
 │   ├── config.ts                  # Rutas workspace, DB global, unbound detection y deriveProjectId
 │   ├── security.ts                # Path sandboxing, escritura atómica y resúmenes diff
@@ -697,6 +703,7 @@ MCP-2.0/
 │   └── memory_engine/
 │       ├── db.ts                  # node:sqlite WAL (SCHEMA_VERSION=6) + triggers FTS5 + migraciones
 │       ├── design_system.ts       # Team Design System RAG (`dsx_*`), export/import YAML/Figma JSON/MD + TF-IDF
+│       ├── figma_mcp_sync.ts      # Cliente MCP directo (`design_system.sync_mcp` / `mcp2-design sync-figma`) para Figma Desktop MCP
 │       ├── memory_store.ts        # Contexto, negocio, arquitectura y superseded links
 │       ├── code_kb.ts             # Errores, tests, lint, antipatrones cross-project
 │       ├── global_rules.ts        # Reglas generales multi-proyecto
@@ -714,7 +721,7 @@ MCP-2.0/
 ├── skills/
 │   └── mcp2-core/
 │       └── SKILL.md               # MCP Skill (io.modelcontextprotocol/skills)
-└── tests/                         # Suite node:test (27 tests unitarios, migraciones v6, CLI y E2E stdio/HTTP)
+└── tests/                         # Suite node:test (29 tests unitarios, migraciones v6, CLI, Figma MCP sync y E2E stdio/HTTP)
 ```
 
 ---
@@ -773,4 +780,4 @@ mcp2-server --transport streamable-http --host 127.0.0.1 --port 8765 --token mi-
 - [x] **Fase 2 — `docs_engine` + `auto_capture` (YAML + Markdown):** `doc.create` (`.yaml`/`.yml`/`.md`), `md.section` (`.md` nativo o `.yaml` AST), `yaml.patch` (AST con comentarios, claves con puntos/corchetes y Ajv) y auto-captura con índice `details` en SQLite.
 - [x] **Fase 3 — Scripts de Embeddings sin LLM:** `scripts/embed_sync.mjs`, `scripts/embed_query.mjs`, proveedor `tfidf` / `@huggingface/transformers` y fusión híbrida RRF *lazy*.
 - [x] **Fase 4 — Conectividad Universal MCP, `MCP Roots`, `Prompts`, distribución GitHub & E2E:** Soporte multi-cliente (`claude-desktop`, `claude`, `cursor`, `vscode`/`copilot`, `opencode`, `windsurf`, `cline`, `roo`, `antigravity`), schemas compatibles sin `propertyNames`/`nullable`, `annotations`, `MCP roots` + modo global *unbound*, `--doctor` / `--print-config`, `/health` + Bearer token en `streamable-http` y paquete listo con `dist/` para `npm` / `pnpm` desde GitHub.
-- [x] **Fase 5 — Team Design System RAG (`dsx_*`), migración `SCHEMA_VERSION=6`, import/export y CLI `mcp2-design`:** Almacén `design_systems` + `design_system_entries` + `design_system_fts` + vector TF-IDF inmediato, consulta RAG vía `search(target="design_system")` y `memory://design-system`, prompt interactivo `/design-system`, ops `design_system.configure` / `upsert` / `import` / `export` / `delete` (paquetes `.yaml`, tokens Figma/W3C `.json` `$value`, guías `.md` y URLs HTTPS) y CLI `mcp2-design`.
+- [x] **Fase 5 — Team Design System RAG (`dsx_*`), Figma MCP Sync, migración `SCHEMA_VERSION=6` y CLI `mcp2-design`:** Almacén `design_systems` + `design_system_entries` + `design_system_fts` + vector TF-IDF inmediato, consulta RAG vía `search(target="design_system")` y `memory://design-system`, sincronización directa MCP→MCP con Figma Desktop (`design_system.sync_mcp` / `mcp2-design sync-figma`), prompt `/design-system` (incluyendo modo `sync-figma` Agente Puente para Figma remoto OAuth), import/export (`YAML`, tokens Figma/W3C `.json` `$value`, `.md`, HTTPS) y CLI `mcp2-design`.
