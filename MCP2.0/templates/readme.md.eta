@@ -1,0 +1,28 @@
+# <%= it.name %>
+
+<%= it.summary %>
+<% if (Array.isArray(it.stack) && it.stack.length) { %>
+
+## Stack
+
+<% for (const item of it.stack) { %>- <%= item %>
+<% } %><% } %><% if (it.install) { %>
+
+## Instalación
+
+```bash
+<%= it.install %>
+```
+<% } %><% if (it.usage) { %>
+
+## Uso
+
+```bash
+<%= it.usage %>
+```
+<% } %><% if (Array.isArray(it.sections)) { for (const section of it.sections) { %>
+
+## <%= section.title %>
+
+<%= section.content %>
+<% } } %>

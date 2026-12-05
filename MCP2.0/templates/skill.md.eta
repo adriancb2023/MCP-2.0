@@ -1,0 +1,16 @@
+---
+name: <%= it.name %>
+description: <%= it.description %>
+---
+
+# <%= it.name %>
+
+## Reglas operativas
+
+<% it.rules.forEach((rule, idx) => { %><%= idx + 1 %>. <%= rule %>
+<% }) %><% if (Array.isArray(it.examples) && it.examples.length) { %>
+
+## Ejemplos rápidos
+
+<% for (const ex of it.examples) { %>- `<%= ex %>`
+<% } %><% } %>

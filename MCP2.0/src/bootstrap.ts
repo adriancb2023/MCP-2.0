@@ -1,0 +1,294 @@
+#!/usr/bin/env node
+/** Automatic workspace stack scanner, project memory seeder, and `mcp2-init` CLI. */
+
+import fs from "node:fs";
+import path from "node:path";
+import { parseArgs } from "node:util";
+import YAML from "yaml";
+
+import { deriveProjectId, isDirectCliRun, loadSettings } from "./config.js";
+import { applyHarnessConfigs } from "./harness_adapters.js";
+import { Database } from "./memory_engine/db.js";
+import { MemoryStore } from "./memory_engine/memory_store.js";
+
+export interface WorkspaceScan {
+  name: string;
+  stack: string[];
+  commands: Record<string, string>;
+  services: string[];
+  source_files: string[];
+}
+
+export function scanWorkspaceStack(workspaceRoot: string): WorkspaceScan {
+  const root = path.resolve(workspaceRoot);
+  const stack: string[] = [];
+  const commands: Record<string, string> = {};
+  const services: string[] = [];
+  const sourceFiles: string[] = [];
+
+  const addStack = (item: string): void => {
+    const norm = item.trim().toLowerCase();
+    if (norm && !stack.includes(norm)) stack.push(norm);
+  };
+
+  const pkgJsonPath = path.join(root, "package.json");
+  if (fs.existsSync(pkgJsonPath)) {
+    sourceFiles.push("package.json");
+    addStack("node");
+    try {
+      const data = JSON.parse(fs.readFileSync(pkgJsonPath, "utf8")) as {
+        dependencies?: Record<string, unknown>;
+        devDependencies?: Record<string, unknown>;
+        scripts?: Record<string, unknown>;
+      };
+      const deps = { ...(data.dependencies ?? {}), ...(data.devDependencies ?? {}) };
+      for (const pkg of [
+        "typescript",
+        "react",
+        "next",
+        "vue",
+        "vitest",
+        "jest",
+        "eslint",
+        "vite",
+        "hono",
+        "zod",
+      ]) {
+        if (pkg in deps) addStack(pkg);
+      }
+      for (const key of ["dev", "build", "test", "lint"]) {
+        if (data.scripts && key in data.scripts) {
+          commands[key] ??= `npm run ${key}`;
+        }
+      }
+    } catch {
+      // ignore invalid package.json
+    }
+  }
+
+  if (fs.existsSync(path.join(root, "tsconfig.json"))) {
+    sourceFiles.push("tsconfig.json");
+    addStack("typescript");
+  }
+
+  const pyproject = path.join(root, "pyproject.toml");
+  if (fs.existsSync(pyproject)) {
+    sourceFiles.push("pyproject.toml");
+    addStack("python");
+    const raw = fs.readFileSync(pyproject, "utf8").toLowerCase();
+    for (const pkg of ["fastapi", "django", "flask", "pydantic", "pytest", "ruff"]) {
+      if (raw.includes(pkg)) addStack(pkg);
+    }
+    if (raw.includes("pytest")) commands.test ??= "uv run pytest";
+    if (raw.includes("ruff")) commands.lint ??= "uv run ruff check .";
+  }
+
+  if (fs.existsSync(path.join(root, "Cargo.toml"))) {
+    sourceFiles.push("Cargo.toml");
+    addStack("rust");
+    commands.test ??= "cargo test";
+  }
+
+  if (fs.existsSync(path.join(root, "go.mod"))) {
+    sourceFiles.push("go.mod");
+    addStack("go");
+    commands.test ??= "go test ./...";
+  }
+
+  for (const composeName of [
+    "docker-compose.yml",
+    "docker-compose.yaml",
+    "compose.yml",
+    "compose.yaml",
+  ]) {
+    const composeFile = path.join(root, composeName);
+    if (fs.existsSync(composeFile)) {
+      sourceFiles.push(composeName);
+      addStack("docker");
+      try {
+        const parsed = YAML.parse(fs.readFileSync(composeFile, "utf8")) as {
+          services?: Record<string, unknown>;
+        } | null;
+        if (parsed?.services && typeof parsed.services === "object") {
+          services.push(...Object.keys(parsed.services).slice(0, 10));
+        }
+      } catch {
+        // ignore invalid yaml during scan
+      }
+      break;
+    }
+  }
+
+  if (fs.existsSync(path.join(root, "README.md"))) {
+    sourceFiles.push("README.md");
+  }
+
+  return {
+    name: path.basename(root) || "workspace",
+    stack,
+    commands,
+    services,
+    source_files: sourceFiles,
+  };
+}
+
+export function ensureProjectBootstrapped(
+  db: Database,
+  memory: MemoryStore,
+  workspaceRoot: string,
+  projectId?: string | null
+): { projectId: string; seededEntries: string[] } {
+  const root = path.resolve(workspaceRoot);
+  let resolvedId = projectId ?? null;
+  let existing: { id: string } | undefined;
+
+  if (resolvedId) {
+    existing = db.conn.prepare("SELECT id FROM projects WHERE id = ?").get(resolvedId) as
+      | { id: string }
+      | undefined;
+  } else {
+    existing = db.conn.prepare("SELECT id FROM projects WHERE root_path = ?").get(root) as
+      | { id: string }
+      | undefined;
+    if (existing) {
+      resolvedId = existing.id;
+    } else {
+      resolvedId = deriveProjectId(root);
+      existing = db.conn.prepare("SELECT id FROM projects WHERE id = ?").get(resolvedId) as
+        | { id: string }
+        | undefined;
+    }
+  }
+
+  if (existing && resolvedId) {
+    return { projectId: existing.id, seededEntries: [] };
+  }
+
+  const finalId = resolvedId ?? deriveProjectId(root);
+  const scan = scanWorkspaceStack(root);
+  db.ensureProject(finalId, {
+    name: scan.name,
+    rootPath: root,
+    stack: scan.stack,
+  });
+
+  const summaryParts: string[] = [];
+  if (scan.stack.length > 0) summaryParts.push(`Stack: ${scan.stack.join(", ")}`);
+  if (Object.keys(scan.commands).length > 0) {
+    const cmds = Object.entries(scan.commands)
+      .map(([k, v]) => `${k}=\`${v}\``)
+      .join(", ");
+    summaryParts.push(`Comandos: ${cmds}`);
+  }
+  if (scan.services.length > 0) summaryParts.push(`Servicios: ${scan.services.join(", ")}`);
+
+  const seededEntries: string[] = [];
+  if (summaryParts.length > 0) {
+    const res = memory.upsert({
+      projectId: finalId,
+      kind: "context",
+      title: `Contexto inicial: ${scan.name}`,
+      summary: summaryParts.join(" | "),
+      tags: [...scan.stack, "bootstrap"],
+      sourceFiles: scan.source_files,
+      projectRoot: root,
+      projectStack: scan.stack,
+    });
+    seededEntries.push(res.id);
+  }
+
+  return { projectId: finalId, seededEntries };
+}
+
+export function bootstrapWorkspace(opts: {
+  db: Database;
+  memory: MemoryStore;
+  workspaceRoot: string;
+  serverPackageRoot: string;
+  projectId?: string | null;
+  harness?: string;
+  npxPackage?: string | null;
+  dryRun?: boolean;
+}): Record<string, unknown> {
+  const resolvedId = opts.projectId || deriveProjectId(opts.workspaceRoot);
+  const scan = scanWorkspaceStack(opts.workspaceRoot);
+  let seededEntries: string[] = [];
+  let finalId = resolvedId;
+
+  if (!opts.dryRun) {
+    const seeded = ensureProjectBootstrapped(opts.db, opts.memory, opts.workspaceRoot, resolvedId);
+    finalId = seeded.projectId;
+    seededEntries = seeded.seededEntries;
+  }
+
+  const harnessRes = applyHarnessConfigs({
+    workspaceRoot: opts.workspaceRoot,
+    serverPackageRoot: opts.serverPackageRoot,
+    dbPath: opts.db.dbPath,
+    projectId: finalId,
+    harness: opts.harness ?? "auto",
+    npxPackage: opts.npxPackage ?? null,
+    dryRun: opts.dryRun ?? false,
+  });
+
+  return {
+    ...harnessRes,
+    op: "workspace.bootstrap",
+    status: opts.dryRun ? "dry_run" : "ok",
+    project_id: finalId,
+    stack: scan.stack,
+    seeded_entries: seededEntries,
+  };
+}
+
+export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
+  const settings = loadSettings();
+  const { values } = parseArgs({
+    args: argv,
+    options: {
+      workspace: { type: "string", default: settings.defaultWorkspace },
+      harness: { type: "string", default: "auto" },
+      "project-id": { type: "string" },
+      db: { type: "string", default: settings.dbPath },
+      "npx-package": { type: "string" },
+      "dry-run": { type: "boolean", default: false },
+      help: { type: "boolean", short: "h", default: false },
+    },
+  });
+
+  if (values.help) {
+    console.log(
+      "Usage: mcp2-init [--workspace <dir>] [--harness auto|claude|cursor|vscode|antigravity|all] [--project-id <id>] [--db <path>] [--npx-package <pkg>] [--dry-run]"
+    );
+    return 0;
+  }
+
+  const db = new Database(String(values.db));
+  try {
+    const memory = new MemoryStore(db);
+    const result = bootstrapWorkspace({
+      db,
+      memory,
+      workspaceRoot: path.resolve(String(values.workspace)),
+      serverPackageRoot: settings.packageRoot,
+      projectId: values["project-id"] ?? null,
+      harness: String(values.harness),
+      npxPackage: values["npx-package"] ?? settings.npxPackage,
+      dryRun: Boolean(values["dry-run"]),
+    });
+    console.log(JSON.stringify(result, null, 2));
+    return 0;
+  } finally {
+    db.close();
+  }
+}
+
+if (isDirectCliRun(import.meta.url)) {
+  main().then(
+    (code) => process.exit(code),
+    (err) => {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+  );
+}

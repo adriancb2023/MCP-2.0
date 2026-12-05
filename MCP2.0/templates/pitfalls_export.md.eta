@@ -1,0 +1,11 @@
+# Base de Conocimiento de Código<% if (it.project_id) { %> — <%= it.project_id %><% } %>
+
+<% if (!it.entries || it.entries.length === 0) { %>_No hay registros en la base de conocimiento._
+<% } else { for (const item of it.entries) { %>## [<%= item.kind %>] <%= item.title %>
+
+- **ID:** `<%= item.id %>` | **Scope:** <%= item.scope %><% if (item.language) { %> | **Lang:** <%= item.language %><% } %><% if (item.framework) { %> | **Framework:** <%= item.framework %><% } %> | **Reusado:** <%= item.times_reused %>x
+<% if (item.root_cause) { %>- **Causa raíz:** <%= item.root_cause %>
+<% } %>- **Solución:** <%= item.solution %>
+<% if (item.verified_with) { %>- **Verificado con:** `<%= item.verified_with %>`
+<% } %>
+<% } } %>

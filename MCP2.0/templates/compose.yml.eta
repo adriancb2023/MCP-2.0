@@ -1,0 +1,11 @@
+services:
+<% for (const [svcName, cfg] of Object.entries(it.services)) { %>  <%= svcName %>:
+<% if (cfg.image) { %>    image: <%= cfg.image %>
+<% } %><% if (cfg.build) { %>    build: <%= cfg.build %>
+<% } %><% if (Array.isArray(cfg.ports) && cfg.ports.length) { %>    ports:
+<% for (const p of cfg.ports) { %>      - "<%= p %>"
+<% } %><% } %><% if (cfg.environment && Object.keys(cfg.environment).length) { %>    environment:
+<% for (const [ek, ev] of Object.entries(cfg.environment)) { %>      <%= ek %>: "<%= ev %>"
+<% } %><% } %><% } %><% if (Array.isArray(it.volumes) && it.volumes.length) { %>volumes:
+<% for (const vol of it.volumes) { %>  <%= vol %>:
+<% } %><% } %>

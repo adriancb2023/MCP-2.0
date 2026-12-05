@@ -1,0 +1,24 @@
+name: <%= it.name %>
+
+on:
+  push:
+    branches: <%= JSON.stringify(it.branches) %>
+  pull_request:
+    branches: <%= JSON.stringify(it.branches) %>
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+<% if (it.runtime === 'node') { %>      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: <%= it.install_cmd || 'npm ci' %>
+<% if (it.lint_cmd) { %>      - run: <%= it.lint_cmd %>
+<% } %>      - run: <%= it.test_cmd || 'npm test' %>
+<% } else if (it.runtime === 'python') { %>      - uses: astral-sh/setup-uv@v4
+      - run: <%= it.install_cmd || 'uv sync --extra dev' %>
+<% if (it.lint_cmd) { %>      - run: <%= it.lint_cmd %>
+<% } %>      - run: <%= it.test_cmd || 'uv run pytest' %>
+<% } %>
