@@ -16,6 +16,8 @@ export interface SearchQueryInput {
     detailLevel?: "compact" | "full";
     includeLinks?: boolean;
     limit?: number;
+    maxAgeDays?: number | null;
+    includeStale?: boolean;
 }
 export declare function extractSearchTokens(query: string): string[];
 export declare function buildFtsMatchExpression(query: string): string;

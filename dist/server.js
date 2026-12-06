@@ -1,14 +1,16 @@
 /** MCP 2.0 server factory (`mcp2-core`) using @modelcontextprotocol/server v2 + Skills. */
+import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/server";
 import { loadSkills } from "@modelcontextprotocol/server/ext/skills/node";
+import YAML from "yaml";
 import { z } from "zod";
 import { bootstrapWorkspace, ensureProjectBootstrapped, scanWorkspaceStack, } from "./bootstrap.js";
 import { deriveProjectId, isLikelySystemOrHomeDir, loadSettings, } from "./config.js";
-import { patchMarkdownSection } from "./docs_engine/md_patcher.js";
+import { parseMarkdownSections, patchMarkdownSection } from "./docs_engine/md_patcher.js";
 import { patchYamlFromMarkdownSection, toYamlTargetPath } from "./docs_engine/md_to_yaml.js";
 import { TemplateEngine } from "./docs_engine/templates.js";
 import { patchYamlFile } from "./docs_engine/yaml_patcher.js";
@@ -23,6 +25,7 @@ import { MemoryExporter } from "./memory_engine/exporter.js";
 import { syncDesignSystemFromMcp } from "./memory_engine/figma_mcp_sync.js";
 import { HybridSearchEngine } from "./memory_engine/hybrid_search.js";
 import { GlobalRulesStore } from "./memory_engine/global_rules.js";
+import { getLinksForIds } from "./memory_engine/links.js";
 import { MemoryStore } from "./memory_engine/memory_store.js";
 import { describeKnowledgeSchema } from "./memory_engine/schema_info.js";
 import { assertHttpsOrLoopbackUrl, atomicWriteText, resolveSafePath } from "./security.js";
@@ -63,10 +66,14 @@ export const CAPABILITIES_CATALOG = [
         op: "design_system.sync_mcp",
         args: "mcp_url? (default http://127.0.0.1:3845/mcp), figma_url?, node_id?, tools? ([get_variable_defs,get_design_context]), tool_args?, auth_token?, system_slug?, name?, version?, owner_team?",
     },
+    {
+        op: "design_system.check",
+        args: "system_slug?, component?, content?, hex_colors?, tokens_used?, classes?",
+    },
     { op: "design_system.delete", args: "id | system_slug" },
     {
         op: "knowledge.record",
-        args: "kind, title, solution, scope?, language?, framework?, severity?, symptom?, root_cause?, verified_with?, tags?",
+        args: "kind, title, solution, scope?, language?, framework?, severity?, symptom?, root_cause?, verified_with?, source_ref?, ttl_days?, tags?",
     },
     { op: "knowledge.bump", args: "id" },
     { op: "memory.export_docs", args: "path, dataset?, project_id?, fmt?" },
@@ -228,6 +235,11 @@ async function runOp(ctx, item, wsRoot, pid, prefs, extraTemplateDirs, dryRun) {
                 res.converted_from = verdict.convertedFrom;
                 res.conversion = verdict.conversion;
             }
+            if (!dryRun && res.status !== "blocked") {
+                const inputPayload = item.vars ?? item.changes ?? item.content ?? "";
+                const bytesInputVars = Buffer.byteLength(typeof inputPayload === "string" ? inputPayload : JSON.stringify(inputPayload), "utf8");
+                ctx.db.recordTokenMetrics(bytesInputVars, Number(res.bytes ?? 0));
+            }
             return maybeAutoCapture(ctx, item, wsRoot, pid ?? deriveProjectId(wsRoot), dryRun, autoCaptureEnabled, res, { template, variables });
         }
         case "yaml.patch": {
@@ -254,6 +266,10 @@ async function runOp(ctx, item, wsRoot, pid, prefs, extraTemplateDirs, dryRun) {
                 res.converted_from = mdOrJsonSrc;
                 res.conversion = yamlConv;
             }
+            if (!dryRun && res.status !== "blocked") {
+                const bytesInputVars = Buffer.byteLength(JSON.stringify(item.changes ?? []), "utf8");
+                ctx.db.recordTokenMetrics(bytesInputVars, Number(res.bytes ?? 0));
+            }
             return maybeAutoCapture(ctx, item, wsRoot, pid ?? deriveProjectId(wsRoot), dryRun, autoCaptureEnabled, res);
         }
         case "json.patch": {
@@ -274,6 +290,10 @@ async function runOp(ctx, item, wsRoot, pid, prefs, extraTemplateDirs, dryRun) {
                 validateSchema: item.validate_schema ?? null,
                 dryRun,
             });
+            if (!dryRun && res.status !== "blocked") {
+                const bytesInputVars = Buffer.byteLength(JSON.stringify(item.changes ?? []), "utf8");
+                ctx.db.recordTokenMetrics(bytesInputVars, Number(res.bytes ?? 0));
+            }
             return maybeAutoCapture(ctx, item, wsRoot, pid ?? deriveProjectId(wsRoot), dryRun, autoCaptureEnabled, res);
         }
         case "md.section": {
@@ -317,6 +337,11 @@ async function runOp(ctx, item, wsRoot, pid, prefs, extraTemplateDirs, dryRun) {
             if (verdict.convertedFrom && !res.converted_from) {
                 res.converted_from = verdict.convertedFrom;
                 res.conversion = verdict.conversion;
+            }
+            if (!dryRun && res.status !== "blocked") {
+                const inputPayload = item.vars ?? item.content ?? "";
+                const bytesInputVars = Buffer.byteLength(typeof inputPayload === "string" ? inputPayload : JSON.stringify(inputPayload), "utf8");
+                ctx.db.recordTokenMetrics(bytesInputVars, Number(res.bytes ?? 0));
             }
             return maybeAutoCapture(ctx, item, wsRoot, pid ?? deriveProjectId(wsRoot), dryRun, autoCaptureEnabled, res);
         }
@@ -382,6 +407,8 @@ async function runOp(ctx, item, wsRoot, pid, prefs, extraTemplateDirs, dryRun) {
                 badExample: item.bad_example ?? null,
                 goodExample: item.good_example ?? null,
                 verifiedWith: item.verified_with ?? null,
+                sourceRef: item.source_ref ?? null,
+                ttlDays: typeof item.ttl_days === "number" ? item.ttl_days : null,
                 tags: item.tags ?? null,
             });
             return { op: "knowledge.record", status: "ok", ...res };
@@ -711,6 +738,17 @@ async function runOp(ctx, item, wsRoot, pid, prefs, extraTemplateDirs, dryRun) {
             });
             return { op: "design_system.sync_mcp", status: "ok", ...syncRes };
         }
+        case "design_system.check": {
+            const checkRes = ctx.designSystem.checkCompliance({
+                systemSlug: item.system_slug ?? item.slug ?? null,
+                component: item.component ?? null,
+                content: item.content ?? null,
+                hexColors: Array.isArray(item.hex_colors) ? item.hex_colors.map((x) => String(x)) : null,
+                tokensUsed: Array.isArray(item.tokens_used) ? item.tokens_used.map((x) => String(x)) : null,
+                classes: Array.isArray(item.classes) ? item.classes.map((x) => String(x)) : null,
+            });
+            return { op: "design_system.check", status: "ok", ...checkRes };
+        }
         case "design_system.delete": {
             const id = item.id ?? null;
             const slug = item.system_slug ?? null;
@@ -796,33 +834,87 @@ function runReindexOp(ctx, item, dryRun) {
         pending_count: pending,
     };
 }
-/** Trim trailing `global_rules` and `hits` when serialized search payload exceeds `maxChars`. */
+const STAGE_MEMORY_KINDS = {
+    spec: ["business_decision", "structural_decision", "convention"],
+    "product-pass": ["business_decision", "structural_decision", "convention"],
+    "design-pass": ["business_decision", "structural_decision", "convention"],
+    "arch-pass": ["business_decision", "structural_decision", "convention"],
+    plan: ["context", "structural_decision"],
+    build: ["context", "structural_decision"],
+    review: ["structural_decision", "convention"],
+    ship: ["business_decision", "structural_decision"],
+};
+const SEVERITY_RANK = {
+    critical: 4,
+    high: 3,
+    medium: 2,
+    low: 1,
+};
+function parseFrontmatterAndBody(raw) {
+    const normalized = raw.replace(/\r\n/g, "\n");
+    const allLines = normalized.split("\n");
+    if (allLines[0]?.trim() === "---") {
+        for (let i = 1; i < allLines.length; i++) {
+            if (allLines[i]?.trim() === "---") {
+                let frontmatter = null;
+                try {
+                    const parsed = YAML.parse(allLines.slice(1, i).join("\n"));
+                    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                        frontmatter = parsed;
+                    }
+                }
+                catch {
+                    frontmatter = null;
+                }
+                return {
+                    frontmatter,
+                    bodyStartLineIdx: i + 1,
+                    allLines,
+                    bodyLines: allLines.slice(i + 1),
+                };
+            }
+        }
+    }
+    return {
+        frontmatter: null,
+        bodyStartLineIdx: 0,
+        allLines,
+        bodyLines: allLines,
+    };
+}
+/** Trim trailing arrays when serialized search payload exceeds `maxChars`. */
 export function enforceSearchBudget(payload, maxChars) {
     if (JSON.stringify(payload).length <= maxChars)
         return payload;
     const out = { ...payload };
-    const rules = Array.isArray(out.global_rules) ? [...out.global_rules] : null;
-    const hits = Array.isArray(out.hits) ? [...out.hits] : null;
-    let omitted = 0;
-    while (JSON.stringify({ ...out, ...(rules ? { global_rules: rules } : {}), ...(hits ? { hits } : {}) }).length > maxChars) {
-        if (rules && rules.length > 1) {
-            rules.pop();
-            omitted += 1;
-        }
-        else if (hits && hits.length > 1) {
-            hits.pop();
-            omitted += 1;
-        }
-        else {
-            break;
-        }
+    const arrayKeys = ["global_rules", "hits", "design_tokens", "pitfalls", "active_decisions"].filter((k) => Array.isArray(out[k]));
+    if (arrayKeys.length === 0)
+        return out;
+    const clones = {};
+    for (const k of arrayKeys) {
+        clones[k] = [...out[k]];
     }
-    if (rules)
-        out.global_rules = rules;
-    if (hits) {
-        out.hits = hits;
-        if ("total" in out)
-            out.total = hits.length;
+    let omitted = 0;
+    while (JSON.stringify({ ...out, ...clones }).length > maxChars) {
+        // First trim arrays with > 1 item (longest first); then allow trimming down to 0 if still over budget.
+        let candidate = arrayKeys
+            .filter((k) => clones[k].length > 1)
+            .sort((a, b) => clones[b].length - clones[a].length)[0];
+        if (!candidate) {
+            candidate = arrayKeys
+                .filter((k) => clones[k].length > 0)
+                .sort((a, b) => clones[b].length - clones[a].length)[0];
+        }
+        if (!candidate)
+            break;
+        clones[candidate].pop();
+        omitted += 1;
+    }
+    for (const k of arrayKeys) {
+        out[k] = clones[k];
+    }
+    if (Array.isArray(out.hits) && "total" in out) {
+        out.total = out.hits.length;
     }
     if (omitted > 0) {
         out.budget_truncated = true;
@@ -834,7 +926,7 @@ export function createMcpServer(ctx) {
     const server = new McpServer({
         name: "mcp2-core",
         title: "MCP 2.0 Core (Token-Saver Docs & Memory)",
-        version: "0.2.0",
+        version: "0.3.0",
     }, {
         capabilities: {
             tools: {},
@@ -958,11 +1050,30 @@ export function createMcpServer(ctx) {
                 "projects",
                 "policy",
                 "schema",
+                "stage_bundle",
+                "doc_outline",
+                "stats",
             ])
                 .default("all"),
             query: z.string().default(""),
             project_id: optionalString(),
             workspace_root: optionalString(),
+            stage: z
+                .enum([
+                "spec",
+                "product-pass",
+                "design-pass",
+                "arch-pass",
+                "plan",
+                "build",
+                "review",
+                "ship",
+            ])
+                .optional(),
+            unit: optionalString(),
+            ui: z.boolean().optional(),
+            path: optionalString(),
+            section: optionalString(),
             kinds: optionalStringArray(),
             language: optionalString(),
             framework: optionalString(),
@@ -972,6 +1083,8 @@ export function createMcpServer(ctx) {
             mode: z.enum(["auto", "fts", "hybrid", "semantic"]).default("auto"),
             detail_level: z.enum(["compact", "full"]).default("compact"),
             include_links: z.boolean().default(false),
+            max_age_days: z.number().int().min(0).max(3650).optional(),
+            include_stale: z.boolean().optional(),
             limit: z.number().int().min(1).max(30).default(5),
             max_chars: z.number().int().min(300).max(50000).optional(),
         }),
@@ -1112,6 +1225,175 @@ export function createMcpServer(ctx) {
                 workspace_source: wsRes.source,
             };
         }
+        else if (args.target === "stats") {
+            payload = {
+                token_metrics: ctx.db.getTokenMetrics(),
+                schema_counts: describeKnowledgeSchema(ctx.db).counts,
+            };
+        }
+        else if (args.target === "doc_outline") {
+            if (!wsRes.workspaceRoot) {
+                throw new Error("search(target='doc_outline') requires an active workspace directory. Pass `workspace_root`.");
+            }
+            const rawTarget = (args.path ?? args.query).trim();
+            if (!rawTarget) {
+                throw new Error("search(target='doc_outline') requires `path` (or `query`).");
+            }
+            const docsDir = String(boot?.prefs.docs_dir ?? "docs");
+            const relPath = resolveDocPath(rawTarget, docsDir);
+            const absPath = resolveSafePath(wsRes.workspaceRoot, relPath);
+            if (!fs.existsSync(absPath)) {
+                throw new Error(`Document not found: ${relPath}`);
+            }
+            const rawContent = fs.readFileSync(absPath, "utf8");
+            const sha256 = crypto.createHash("sha256").update(rawContent, "utf8").digest("hex");
+            const { frontmatter, bodyStartLineIdx, allLines, bodyLines } = parseFrontmatterAndBody(rawContent);
+            const parsedSections = parseMarkdownSections(bodyLines);
+            const sections = parsedSections.map((s) => ({
+                level: s.level,
+                title: s.title,
+                line: s.headingLine + bodyStartLineIdx + 1,
+                end_line: s.endLine + bodyStartLineIdx,
+            }));
+            if (args.section && args.section.trim()) {
+                const want = args.section.trim().toLowerCase();
+                const idx = parsedSections.findIndex((s) => s.title.toLowerCase() === want);
+                const matchedIdx = idx >= 0
+                    ? idx
+                    : parsedSections.findIndex((s) => s.title.toLowerCase().includes(want));
+                if (matchedIdx < 0) {
+                    throw new Error(`Section not found in ${relPath}: ${args.section}`);
+                }
+                const matched = parsedSections[matchedIdx];
+                let sectionText = bodyLines.slice(matched.headingLine, matched.endLine).join("\n");
+                const maxLen = args.max_chars ?? undefined;
+                if (maxLen && sectionText.length > maxLen) {
+                    sectionText = `${sectionText.slice(0, Math.max(0, maxLen - 16))}\n...[truncated]`;
+                }
+                payload = {
+                    path: relPath,
+                    frontmatter,
+                    section: matched.title,
+                    content: sectionText,
+                    sha256,
+                };
+            }
+            else {
+                payload = {
+                    path: relPath,
+                    frontmatter,
+                    sections,
+                    sha256,
+                    total_lines: allLines.length,
+                };
+            }
+        }
+        else if (args.target === "stage_bundle") {
+            const stage = args.stage ?? "build";
+            const harnessProfile = activePolicy?.harness_profile ?? "aidlc";
+            const effectivePid = args.project_id ?? boot?.projectId ?? null;
+            const unitOrQuery = [args.query, args.unit].filter(Boolean).join(" ");
+            const globalRules = ctx.rules.list({
+                query: args.query,
+                harness: harnessProfile,
+                extension: args.language ?? null,
+                enabledOnly: true,
+                detailLevel: args.detail_level,
+                includeLinks: args.include_links,
+                limit: Math.min(args.limit, 10),
+            });
+            const stageKinds = STAGE_MEMORY_KINDS[stage] ?? ["context", "structural_decision"];
+            let memRes = ctx.searchEngine.search({
+                target: "memory",
+                query: args.query,
+                projectId: effectivePid,
+                kinds: stageKinds,
+                status: "active",
+                mode: args.mode,
+                detailLevel: args.detail_level,
+                includeLinks: args.include_links,
+                limit: Math.min(args.limit, 8),
+            });
+            if (args.query.trim() &&
+                (!Array.isArray(memRes.hits) || memRes.hits.length === 0)) {
+                memRes = ctx.searchEngine.search({
+                    target: "memory",
+                    query: "",
+                    projectId: effectivePid,
+                    kinds: stageKinds,
+                    status: "active",
+                    mode: "fts",
+                    detailLevel: args.detail_level,
+                    includeLinks: args.include_links,
+                    limit: Math.min(args.limit, 8),
+                });
+            }
+            const activeDecisions = Array.isArray(memRes.hits) ? memRes.hits : [];
+            const kbRes = ctx.searchEngine.search({
+                target: "code_knowledge",
+                query: unitOrQuery,
+                projectId: effectivePid,
+                language: args.language ?? null,
+                framework: args.framework ?? null,
+                scope: "all",
+                status: "active",
+                mode: args.mode,
+                detailLevel: args.detail_level,
+                includeLinks: false,
+                maxAgeDays: args.max_age_days ?? null,
+                includeStale: args.include_stale,
+                limit: Math.max(args.limit, 10),
+            });
+            const rawPitfalls = Array.isArray(kbRes.hits)
+                ? [...kbRes.hits]
+                : [];
+            rawPitfalls.sort((a, b) => {
+                const scoreA = (SEVERITY_RANK[String(a.severity ?? "medium")] ?? 2) +
+                    Number(a.bump_count ?? 0) * 0.5;
+                const scoreB = (SEVERITY_RANK[String(b.severity ?? "medium")] ?? 2) +
+                    Number(b.bump_count ?? 0) * 0.5;
+                return scoreB - scoreA;
+            });
+            const pitfalls = rawPitfalls.slice(0, args.limit);
+            const pitfallIds = pitfalls
+                .map((p) => (typeof p.id === "string" ? p.id : ""))
+                .filter(Boolean);
+            if (pitfallIds.length > 0) {
+                const linkMap = getLinksForIds(ctx.db, pitfallIds);
+                for (const p of pitfalls) {
+                    const id = String(p.id ?? "");
+                    const enforced = (linkMap.get(id) ?? []).filter((l) => l.relation === "enforced_by");
+                    if (enforced.length > 0) {
+                        p.enforced_by = enforced;
+                    }
+                }
+            }
+            const includeDesign = Boolean(args.ui) || stage === "design-pass";
+            let designTokens = [];
+            if (includeDesign) {
+                const dsRes = ctx.searchEngine.search({
+                    target: "design_system",
+                    query: unitOrQuery,
+                    projectId: effectivePid,
+                    scope: "all",
+                    status: "active",
+                    mode: args.mode,
+                    detailLevel: args.detail_level,
+                    includeLinks: false,
+                    limit: args.limit,
+                });
+                designTokens = Array.isArray(dsRes.hits) ? dsRes.hits : [];
+            }
+            payload = {
+                project_id: effectivePid,
+                stage,
+                harness_profile: harnessProfile,
+                global_rules: globalRules,
+                active_decisions: activeDecisions,
+                pitfalls,
+                design_tokens: designTokens,
+            };
+        }
         else {
             const effectiveSearchPid = args.project_id ?? (args.scope === "project" ? boot?.projectId ?? null : null);
             payload = ctx.searchEngine.search({
@@ -1127,6 +1409,8 @@ export function createMcpServer(ctx) {
                 mode: args.mode,
                 detailLevel: args.detail_level,
                 includeLinks: args.include_links,
+                maxAgeDays: args.max_age_days ?? null,
+                includeStale: args.include_stale,
                 limit: args.limit,
             });
             if (args.target === "all") {
@@ -1148,12 +1432,13 @@ export function createMcpServer(ctx) {
             payload.active_project_id = boot.projectId;
             payload.workspace_source = wsRes.source;
         }
-        if (boot?.onboarding && args.target !== "schema") {
+        if (boot?.onboarding && args.target !== "schema" && args.target !== "stats") {
             payload.onboarding = boot.onboarding;
         }
         else if (!wsRes.workspaceRoot &&
             args.target !== "projects" &&
             args.target !== "schema" &&
+            args.target !== "stats" &&
             args.target !== "rules" &&
             args.target !== "design_system") {
             const idx = ctx.memory.getIndex();
@@ -1191,12 +1476,13 @@ export function createMcpServer(ctx) {
                     .describe("doc.create | yaml.patch | md.section | json.patch | memory.upsert | " +
                     "memory.supersede | memory.link | knowledge.record | knowledge.bump | " +
                     "rule.upsert | rule.toggle | rule.delete | " +
-                    "design_system.configure | design_system.upsert | design_system.import | design_system.export | design_system.sync_mcp | design_system.delete | " +
+                    "design_system.configure | design_system.upsert | design_system.import | design_system.export | design_system.sync_mcp | design_system.check | design_system.delete | " +
                     "memory.export_docs | workspace.configure | workspace.bootstrap | knowledge.reindex_embeddings"),
             }))
                 .min(1),
             workspace_root: optionalString(),
             dry_run: z.boolean().default(false),
+            response_mode: z.enum(["compact", "ack"]).default("compact"),
         }),
     }, async (args) => {
         if (args.ops.length > ctx.settings.maxBatchOps) {
@@ -1248,6 +1534,47 @@ export function createMcpServer(ctx) {
             }
         }
         const blockedCount = results.filter((r) => r.status === "blocked").length;
+        if (args.response_mode === "ack" && blockedCount === 0) {
+            const pathSet = new Set();
+            const idSet = new Set();
+            for (const r of results) {
+                if (typeof r.path === "string" && r.path)
+                    pathSet.add(r.path);
+                if (typeof r.id === "string" && r.id)
+                    idSet.add(r.id);
+                if (Array.isArray(r.captured_memory_ids)) {
+                    for (const cid of r.captured_memory_ids) {
+                        if (typeof cid === "string" && cid)
+                            idSet.add(cid);
+                    }
+                }
+                if (Array.isArray(r.entry_ids)) {
+                    for (const eid of r.entry_ids) {
+                        if (typeof eid === "string" && eid)
+                            idSet.add(eid);
+                    }
+                }
+                if (Array.isArray(r.entries)) {
+                    for (const e of r.entries) {
+                        if (typeof e?.id === "string" && e.id)
+                            idSet.add(e.id);
+                    }
+                }
+            }
+            return {
+                content: [
+                    {
+                        type: "text",
+                        text: JSON.stringify({
+                            ok: true,
+                            ops_count: results.length,
+                            paths: Array.from(pathSet),
+                            created_ids: Array.from(idSet),
+                        }),
+                    },
+                ],
+            };
+        }
         const payload = {
             project_id: projectId,
             workspace_source: wsRes.source,
@@ -1357,6 +1684,21 @@ export function createMcpServer(ctx) {
                 uri: uri.href,
                 mimeType: "application/json",
                 text: JSON.stringify(ctx.designSystem.getCatalogSummary()),
+            },
+        ],
+    }));
+    server.registerResource("memory-stats", "memory://stats", {
+        description: "Persistent token savings metrics and database entity counts.",
+        mimeType: "application/json",
+    }, async (uri) => ({
+        contents: [
+            {
+                uri: uri.href,
+                mimeType: "application/json",
+                text: JSON.stringify({
+                    token_metrics: ctx.db.getTokenMetrics(),
+                    schema_counts: describeKnowledgeSchema(ctx.db).counts,
+                }),
             },
         ],
     }));

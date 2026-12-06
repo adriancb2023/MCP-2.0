@@ -2,7 +2,7 @@
 
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 
-import { formatKbRow } from "./code_kb.js";
+import { formatKbRow, isKbRowStale } from "./code_kb.js";
 import { Database, type DbRow, loadJsonList } from "./db.js";
 import { formatDesignEntryRow, normalizeDesignCategory } from "./design_system.js";
 import { getLinksForIds } from "./links.js";
@@ -32,6 +32,8 @@ export interface SearchQueryInput {
   detailLevel?: "compact" | "full";
   includeLinks?: boolean;
   limit?: number;
+  maxAgeDays?: number | null;
+  includeStale?: boolean;
 }
 
 export function extractSearchTokens(query: string): string[] {
@@ -168,6 +170,8 @@ export class HybridSearchEngine {
         status,
         detailLevel,
         limit: searchMode === "hybrid" ? cappedLimit * 3 : cappedLimit,
+        maxAgeDays: input.maxAgeDays ?? null,
+        includeStale: input.includeStale,
       });
     }
 
@@ -191,6 +195,8 @@ export class HybridSearchEngine {
         status,
         detailLevel,
         limit: cappedLimit * 3,
+        maxAgeDays: input.maxAgeDays ?? null,
+        includeStale: input.includeStale,
       });
       if (vecHits.length > 0) {
         if (searchMode === "hybrid" && hits.length > 0) {
@@ -257,6 +263,8 @@ export class HybridSearchEngine {
     status: string;
     detailLevel: "compact" | "full";
     limit: number;
+    maxAgeDays?: number | null;
+    includeStale?: boolean;
   }): Array<Record<string, unknown>> {
     const results: Array<Record<string, unknown>> = [];
     if (opts.target === "memory" || opts.target === "all") {
@@ -280,6 +288,8 @@ export class HybridSearchEngine {
     status: string;
     detailLevel: "compact" | "full";
     limit: number;
+    maxAgeDays?: number | null;
+    includeStale?: boolean;
   }): Array<Record<string, unknown>> {
     const where: string[] = [];
     const params: SQLInputValue[] = ["active"];
@@ -344,6 +354,8 @@ export class HybridSearchEngine {
     status: string;
     detailLevel: "compact" | "full";
     limit: number;
+    maxAgeDays?: number | null;
+    includeStale?: boolean;
   }): Array<Record<string, unknown>> {
     const where: string[] = [];
     const params: SQLInputValue[] = [];
@@ -410,6 +422,8 @@ export class HybridSearchEngine {
     scope: string;
     detailLevel: "compact" | "full";
     limit: number;
+    maxAgeDays?: number | null;
+    includeStale?: boolean;
   }): Array<Record<string, unknown>> {
     const where: string[] = [];
     const params: SQLInputValue[] = [];
@@ -464,10 +478,20 @@ export class HybridSearchEngine {
             .all(...params, fetchLimit)
     ) as DbRow[];
 
-    return collectRows(rows, {
+    const freshRows = rows.filter((r) => {
+      const { stale } = isKbRowStale(r, opts.maxAgeDays);
+      return !(stale && opts.includeStale !== true);
+    });
+
+    return collectRows(freshRows, {
       tags: opts.tags,
       limit: opts.limit,
-      formatter: (r) => formatKbRow(r, opts.detailLevel),
+      formatter: (r) => {
+        const out = formatKbRow(r, opts.detailLevel);
+        const { stale } = isKbRowStale(r, opts.maxAgeDays);
+        if (stale) out.stale = true;
+        return out;
+      },
       scorer: (r) =>
         Math.max(0.01, Number(r.rank_score ?? 1)) *
         (1.0 + Math.min(0.5, Number(r.times_reused ?? 0) * 0.05)),
@@ -486,6 +510,8 @@ export class HybridSearchEngine {
     status: string;
     detailLevel: "compact" | "full";
     limit: number;
+    maxAgeDays?: number | null;
+    includeStale?: boolean;
   }): Array<Record<string, unknown>> {
     if (!this.vectorSearchFn) return [];
     const ranked = this.vectorSearchFn(this.db.conn, opts.target, opts.query, opts.limit * 3);
@@ -579,7 +605,10 @@ export class HybridSearchEngine {
           const rowTags = new Set(loadJsonList(row.tags_json as string | null));
           if ([...reqTags].some((t) => !rowTags.has(t))) continue;
         }
+        const { stale } = isKbRowStale(row, opts.maxAgeDays);
+        if (stale && opts.includeStale !== true) continue;
         formatted = formatKbRow(row, opts.detailLevel);
+        if (stale) formatted.stale = true;
       }
 
       formatted.score = Number(sim.toFixed(4));

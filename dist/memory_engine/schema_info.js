@@ -21,6 +21,7 @@ export function describeKnowledgeSchema(db) {
         design_system_entries: countTableRows(db, "SELECT COUNT(*) AS cnt FROM design_system_entries"),
         knowledge_links: countTableRows(db, "SELECT COUNT(*) AS cnt FROM knowledge_links"),
         embeddings: countTableRows(db, "SELECT COUNT(*) AS cnt FROM embeddings"),
+        token_metrics: db.getTokenMetrics(),
     };
     return {
         schema_version: SCHEMA_VERSION,
@@ -107,6 +108,8 @@ export function describeKnowledgeSchema(db) {
                     "bad_example",
                     "good_example",
                     "verified_with",
+                    "source_ref",
+                    "ttl_days",
                     "tags_json",
                     "times_reused",
                 ],

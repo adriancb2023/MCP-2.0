@@ -1,5 +1,5 @@
 /** FTS5 BM25 + optional lazy semantic search with Reciprocal Rank Fusion (RRF). */
-import { formatKbRow } from "./code_kb.js";
+import { formatKbRow, isKbRowStale } from "./code_kb.js";
 import { loadJsonList } from "./db.js";
 import { formatDesignEntryRow, normalizeDesignCategory } from "./design_system.js";
 import { getLinksForIds } from "./links.js";
@@ -116,6 +116,8 @@ export class HybridSearchEngine {
                 status,
                 detailLevel,
                 limit: searchMode === "hybrid" ? cappedLimit * 3 : cappedLimit,
+                maxAgeDays: input.maxAgeDays ?? null,
+                includeStale: input.includeStale,
             });
         }
         const shouldTryVector = this.vectorSearchFn !== null &&
@@ -136,6 +138,8 @@ export class HybridSearchEngine {
                 status,
                 detailLevel,
                 limit: cappedLimit * 3,
+                maxAgeDays: input.maxAgeDays ?? null,
+                includeStale: input.includeStale,
             });
             if (vecHits.length > 0) {
                 if (searchMode === "hybrid" && hits.length > 0) {
@@ -337,10 +341,20 @@ export class HybridSearchEngine {
                ORDER BY k.times_reused DESC, k.updated_at DESC
                LIMIT ?`)
                 .all(...params, fetchLimit));
-        return collectRows(rows, {
+        const freshRows = rows.filter((r) => {
+            const { stale } = isKbRowStale(r, opts.maxAgeDays);
+            return !(stale && opts.includeStale !== true);
+        });
+        return collectRows(freshRows, {
             tags: opts.tags,
             limit: opts.limit,
-            formatter: (r) => formatKbRow(r, opts.detailLevel),
+            formatter: (r) => {
+                const out = formatKbRow(r, opts.detailLevel);
+                const { stale } = isKbRowStale(r, opts.maxAgeDays);
+                if (stale)
+                    out.stale = true;
+                return out;
+            },
             scorer: (r) => Math.max(0.01, Number(r.rank_score ?? 1)) *
                 (1.0 + Math.min(0.5, Number(r.times_reused ?? 0) * 0.05)),
         });
@@ -447,7 +461,12 @@ export class HybridSearchEngine {
                     if ([...reqTags].some((t) => !rowTags.has(t)))
                         continue;
                 }
+                const { stale } = isKbRowStale(row, opts.maxAgeDays);
+                if (stale && opts.includeStale !== true)
+                    continue;
                 formatted = formatKbRow(row, opts.detailLevel);
+                if (stale)
+                    formatted.stale = true;
             }
             formatted.score = Number(sim.toFixed(4));
             results.push(formatted);

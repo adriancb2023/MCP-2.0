@@ -21,8 +21,14 @@ export interface RecordKnowledgeInput {
     badExample?: string | null;
     goodExample?: string | null;
     verifiedWith?: string | null;
+    sourceRef?: string | null;
+    ttlDays?: number | null;
     tags?: string[] | null;
 }
+export declare function isKbRowStale(row: DbRow, maxAgeDays?: number | null): {
+    stale: boolean;
+    ageDays: number;
+};
 export declare function formatKbRow(row: DbRow, detailLevel?: "compact" | "full"): Record<string, unknown>;
 export declare class CodeKnowledgeBase {
     private readonly db;

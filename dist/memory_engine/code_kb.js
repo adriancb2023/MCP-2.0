@@ -20,6 +20,18 @@ export const KB_KIND_ALIASES = {
 };
 export const KB_SCOPES = ["global", "project"];
 export const KB_SEVERITIES = ["low", "medium", "high", "critical"];
+export function isKbRowStale(row, maxAgeDays) {
+    const updatedMs = Date.parse(String(row.updated_at ?? row.created_at ?? ""));
+    const ageDays = Number.isFinite(updatedMs)
+        ? Math.max(0, (Date.now() - updatedMs) / 86_400_000)
+        : 0;
+    const ttl = typeof row.ttl_days === "number" && Number.isFinite(row.ttl_days)
+        ? row.ttl_days
+        : null;
+    const expiredTtl = ttl !== null && ageDays > ttl;
+    const expiredMaxAge = typeof maxAgeDays === "number" && Number.isFinite(maxAgeDays) && ageDays > maxAgeDays;
+    return { stale: expiredTtl || expiredMaxAge, ageDays };
+}
 export function formatKbRow(row, detailLevel = "compact") {
     const item = {
         id: row.id,
@@ -33,6 +45,8 @@ export function formatKbRow(row, detailLevel = "compact") {
         root_cause: row.root_cause ?? null,
         solution: row.solution,
         verified_with: row.verified_with ?? null,
+        source_ref: row.source_ref ?? null,
+        ttl_days: row.ttl_days ?? null,
         tags: loadJsonList(row.tags_json),
         times_reused: row.times_reused,
     };
@@ -74,6 +88,10 @@ export class CodeKnowledgeBase {
         const originPid = input.originProjectId ?? null;
         const dedupHash = computeHash(scope, scope === "project" ? (originPid ?? "__project__") : "__global__", resolvedKind, normLang, normFw, input.title, input.symptom ?? null);
         const now = utcNow();
+        const ttlDays = typeof input.ttlDays === "number" && Number.isFinite(input.ttlDays) && input.ttlDays > 0
+            ? Math.round(input.ttlDays)
+            : null;
+        const sourceRef = input.sourceRef?.trim() || null;
         return this.db.transaction(() => {
             if (originPid) {
                 const stack = [normLang, normFw].filter((x) => Boolean(x));
@@ -93,12 +111,14 @@ export class CodeKnowledgeBase {
                  bad_example = COALESCE(?, bad_example),
                  good_example = COALESCE(?, good_example),
                  verified_with = COALESCE(?, verified_with),
+                 source_ref = COALESCE(?, source_ref),
+                 ttl_days = COALESCE(?, ttl_days),
                  tags_json = ?,
                  times_reused = times_reused + 1,
                  last_reused_at = ?,
                  updated_at = ?
              WHERE id = ?`)
-                    .run(severity, input.symptom ?? null, input.rootCause ?? null, input.solution.trim(), input.badExample ?? null, input.goodExample ?? null, input.verifiedWith ?? null, dumpJson(mergedTags), now, now, existing.id);
+                    .run(severity, input.symptom ?? null, input.rootCause ?? null, input.solution.trim(), input.badExample ?? null, input.goodExample ?? null, input.verifiedWith ?? null, sourceRef, ttlDays, dumpJson(mergedTags), now, now, existing.id);
                 return { id: existing.id, action: "updated", kind: resolvedKind, scope };
             }
             const entryId = newId("ck");
@@ -106,10 +126,10 @@ export class CodeKnowledgeBase {
                 .prepare(`INSERT INTO code_knowledge (
              id, origin_project_id, scope, kind, language, framework, severity,
              title, symptom, root_cause, solution, bad_example, good_example,
-             verified_with, tags_json, dedup_hash, times_reused, last_reused_at,
+             verified_with, source_ref, ttl_days, tags_json, dedup_hash, times_reused, last_reused_at,
              created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)`)
-                .run(entryId, originPid, scope, resolvedKind, normLang, normFw, severity, input.title.trim(), input.symptom ?? null, input.rootCause ?? null, input.solution.trim(), input.badExample ?? null, input.goodExample ?? null, input.verifiedWith ?? null, dumpJson(normTags), dedupHash, now, now);
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)`)
+                .run(entryId, originPid, scope, resolvedKind, normLang, normFw, severity, input.title.trim(), input.symptom ?? null, input.rootCause ?? null, input.solution.trim(), input.badExample ?? null, input.goodExample ?? null, input.verifiedWith ?? null, sourceRef, ttlDays, dumpJson(normTags), dedupHash, now, now);
             return { id: entryId, action: "created", kind: resolvedKind, scope };
         });
     }

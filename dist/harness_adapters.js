@@ -1040,7 +1040,7 @@ export function buildClientConfigSnippets(opts) {
                 "mcp2-core": {
                     ...globalStdio,
                     transport: "stdio",
-                    version: "0.2.0",
+                    version: "0.3.0",
                     purpose: "Docs YAML+MD (aidlc-docs), memoria FTS5, known-errors y Design System RAG",
                 },
             },

@@ -1,6 +1,7 @@
 /** Integration tests aligning mcp2-core with aidlc-factory v1 and harness-v2-factory (`harness-mcp2.0`). */
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -397,4 +398,380 @@ test("TemplateEngine catalog handles .md.eta & ignores README.md, scopes ADR sta
   } finally {
     await client.close();
   }
+});
+
+test("v0.3.0 coordinated features: stage_bundle, doc_outline, design_system.check, KB TTL cache, ack & token metrics", async () => {
+  const ws = makeTempDir("mcp2-v030-ws-");
+  const dataDir = makeTempDir("mcp2-v030-data-");
+  const dbPath = path.join(dataDir, "memory.db");
+  fs.mkdirSync(path.join(ws, "aidlc-docs"), { recursive: true });
+  fs.writeFileSync(
+    path.join(ws, "package.json"),
+    JSON.stringify({ name: "v030-app", dependencies: { next: "15.0.0", react: "19.0.0" } }),
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(ws, "aidlc-docs", "architecture.md"),
+    [
+      "---",
+      "status: Accepted",
+      "owner: platform",
+      "---",
+      "",
+      "# Architecture",
+      "",
+      "## Overview",
+      "Core modular monolith.",
+      "",
+      "## Auth Flow",
+      "JWT with rotating refresh tokens in Redis.",
+      "",
+    ].join("\n"),
+    "utf8"
+  );
+
+  // Verify v6 -> v7 idempotent migration on an existing v6 database
+  const v6Db = new Database(dbPath);
+  v6Db.conn.exec("DELETE FROM schema_meta WHERE version > 6");
+  v6Db.close();
+  const migratedDb = new Database(dbPath);
+  const verRow = migratedDb.conn
+    .prepare("SELECT MAX(version) AS v FROM schema_meta")
+    .get() as { v: number };
+  assert.equal(verRow.v, 7);
+  migratedDb.close();
+
+  const settings = loadSettings({ dbPath });
+  const cliJs = path.join(settings.packageRoot, "dist", "cli.js");
+  const client = new Client({ name: "hv2-v030-e2e", version: "0.3.0" });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [cliJs, "--transport", "stdio", "--db", dbPath, "--workspace", ws],
+  });
+  await client.connect(transport);
+
+  try {
+    // 1. Seed workspace (aidlc), rules, memories, KB (with ttl_days & source_ref), links, and design system
+    const seedRes = await client.callTool({
+      name: "execute",
+      arguments: {
+        workspace_root: ws,
+        response_mode: "ack",
+        ops: [
+          {
+            op: "workspace.configure",
+            docs_dir: "aidlc-docs",
+            apply_preset: "aidlc",
+            auto_capture: false,
+          },
+          {
+            op: "rule.upsert",
+            rule_key: "r-ts-strict",
+            title: "Strict TS",
+            instruction: "Enable strict TypeScript checks.",
+            applies_to_harnesses: ["aidlc"],
+            applies_to_extensions: ["ts"],
+          },
+          {
+            op: "memory.upsert",
+            kind: "business_decision",
+            title: "B2B billing model",
+            summary: "Monthly per-seat billing.",
+          },
+          {
+            op: "memory.upsert",
+            kind: "context",
+            title: "Auth unit context",
+            summary: "Auth unit uses JWT + Redis.",
+          },
+          {
+            op: "knowledge.record",
+            kind: "error_fix",
+            title: "Auth refresh race condition",
+            solution: "Lock refresh rotation per session ID.",
+            language: "ts",
+            framework: "nextjs",
+            severity: "critical",
+            source_ref: "cookbook:nextjs/auth-refresh",
+            ttl_days: 7,
+            tags: ["auth"],
+          },
+          {
+            op: "knowledge.record",
+            kind: "snippet_recipe",
+            title: "Stale Next.js middleware cache",
+            solution: "Old middleware pattern.",
+            language: "ts",
+            framework: "nextjs",
+            severity: "low",
+            source_ref: "context7:nextjs/14",
+            ttl_days: 5,
+            tags: ["auth"],
+          },
+          {
+            op: "design_system.configure",
+            name: "Acme UI",
+            slug: "acme",
+          },
+          {
+            op: "design_system.upsert",
+            system_slug: "acme",
+            category: "color",
+            title: "Brand Primary",
+            tokens: { "color.primary": "#2563EB", "color.surface": "#FFFFFF" },
+            donts: ["Do not use inline #ff0000"],
+            content: "Primary interactive blue token.",
+          },
+          {
+            op: "doc.create",
+            template: "adr",
+            path: "@docs/adrs/ADR-0001-auth.md",
+            vars: {
+              id: "ADR-0001",
+              title: "Auth Tokens",
+              context: "Need stateless auth.",
+              decision: "Use short-lived JWT.",
+            },
+          },
+        ],
+      },
+    });
+    assert.notEqual(
+      seedRes.isError,
+      true,
+      String((seedRes.content[0] as { text?: string }).text ?? "")
+    );
+    const ackPayload = JSON.parse(String((seedRes.content[0] as { text?: string }).text)) as {
+      ok: boolean;
+      ops_count: number;
+      paths: string[];
+      created_ids: string[];
+    };
+    assert.equal(ackPayload.ok, true);
+    assert.equal(ackPayload.ops_count, 9);
+    assert.ok(ackPayload.paths.includes("aidlc-docs/adrs/ADR-0001-auth.md"));
+    assert.ok(ackPayload.created_ids.length >= 5);
+
+    // Link critical pitfall -> rule (enforced_by) and age the stale KB entry in SQLite
+    const directDb = new Database(dbPath);
+    try {
+      const critRow = directDb.conn
+        .prepare("SELECT id FROM code_knowledge WHERE title = ?")
+        .get("Auth refresh race condition") as { id: string };
+      const staleRow = directDb.conn
+        .prepare("SELECT id FROM code_knowledge WHERE title = ?")
+        .get("Stale Next.js middleware cache") as { id: string };
+      const ruleRow = directDb.conn
+        .prepare("SELECT id FROM global_rules WHERE rule_key = ?")
+        .get("r-ts-strict") as { id: string };
+      directDb.conn
+        .prepare(
+          "INSERT INTO knowledge_links (from_id, to_id, relation, created_at) VALUES (?, ?, 'enforced_by', ?)"
+        )
+        .run(critRow.id, ruleRow.id, new Date().toISOString());
+      const oldDate = new Date(Date.now() - 20 * 86_400_000).toISOString();
+      directDb.conn
+        .prepare("UPDATE code_knowledge SET updated_at = ? WHERE id = ?")
+        .run(oldDate, staleRow.id);
+    } finally {
+      directDb.close();
+    }
+
+    // 2. Test KB TTL filtering (exclude stale by default, include when include_stale=true)
+    const freshKb = await client.callTool({
+      name: "search",
+      arguments: { target: "code_knowledge", query: "auth", language: "ts", limit: 10 },
+    });
+    const freshKbPayload = JSON.parse(String((freshKb.content[0] as { text?: string }).text)) as {
+      hits: Array<{ title: string; source_ref?: string; ttl_days?: number }>;
+    };
+    assert.ok(freshKbPayload.hits.some((h) => h.title === "Auth refresh race condition"));
+    assert.equal(
+      freshKbPayload.hits.some((h) => h.title === "Stale Next.js middleware cache"),
+      false
+    );
+    const critHit = freshKbPayload.hits.find((h) => h.title === "Auth refresh race condition");
+    assert.equal(critHit?.source_ref, "cookbook:nextjs/auth-refresh");
+    assert.equal(critHit?.ttl_days, 7);
+
+    const allKb = await client.callTool({
+      name: "search",
+      arguments: {
+        target: "code_knowledge",
+        query: "middleware",
+        include_stale: true,
+        limit: 10,
+      },
+    });
+    const allKbPayload = JSON.parse(String((allKb.content[0] as { text?: string }).text)) as {
+      hits: Array<{ title: string; stale?: boolean }>;
+    };
+    assert.ok(allKbPayload.hits.some((h) => h.title === "Stale Next.js middleware cache" && h.stale === true));
+
+    // 3. Test search(target="stage_bundle") for build (ui=false) and design-pass (ui=true)
+    const buildBundleRes = await client.callTool({
+      name: "search",
+      arguments: {
+        target: "stage_bundle",
+        stage: "build",
+        unit: "auth",
+        language: "ts",
+        framework: "nextjs",
+        ui: false,
+      },
+    });
+    const buildBundle = JSON.parse(
+      String((buildBundleRes.content[0] as { text?: string }).text)
+    ) as {
+      stage: string;
+      harness_profile: string;
+      global_rules: Array<{ rule_key: string }>;
+      active_decisions: Array<{ kind: string; title: string }>;
+      pitfalls: Array<{ title: string; enforced_by?: Array<{ to_id: string }> }>;
+      design_tokens: unknown[];
+    };
+    assert.equal(buildBundle.stage, "build");
+    assert.equal(buildBundle.harness_profile, "aidlc");
+    assert.ok(buildBundle.global_rules.some((r) => r.rule_key === "r-ts-strict"));
+    assert.ok(buildBundle.active_decisions.some((m) => m.kind === "context"));
+    assert.equal(
+      buildBundle.active_decisions.some((m) => m.kind === "business_decision"),
+      false
+    );
+    assert.equal(buildBundle.pitfalls[0]?.title, "Auth refresh race condition");
+    assert.ok((buildBundle.pitfalls[0]?.enforced_by?.length ?? 0) >= 1);
+    assert.equal(buildBundle.design_tokens.length, 0);
+
+    const designBundleRes = await client.callTool({
+      name: "search",
+      arguments: { target: "stage_bundle", stage: "design-pass", ui: true, query: "Primary" },
+    });
+    const designBundle = JSON.parse(
+      String((designBundleRes.content[0] as { text?: string }).text)
+    ) as {
+      active_decisions: Array<{ kind: string }>;
+      design_tokens: Array<{ title: string }>;
+    };
+    assert.ok(designBundle.active_decisions.some((m) => m.kind === "business_decision"));
+    assert.ok(designBundle.design_tokens.some((d) => d.title === "Brand Primary"));
+
+    // 4. Test search(target="doc_outline") with and without section
+    const outlineRes = await client.callTool({
+      name: "search",
+      arguments: { target: "doc_outline", path: "@docs/architecture.md", workspace_root: ws },
+    });
+    const outline = JSON.parse(String((outlineRes.content[0] as { text?: string }).text)) as {
+      path: string;
+      frontmatter: { status?: string };
+      sections: Array<{ level: number; title: string; line: number; end_line: number }>;
+      sha256: string;
+      total_lines: number;
+    };
+    assert.equal(outline.path, "aidlc-docs/architecture.md");
+    assert.equal(outline.frontmatter?.status, "Accepted");
+    assert.ok(outline.sections.some((s) => s.title === "Auth Flow" && s.line > 6));
+    assert.equal(outline.sha256.length, 64);
+
+    const sectionRes = await client.callTool({
+      name: "search",
+      arguments: {
+        target: "doc_outline",
+        path: "@docs/architecture.md",
+        section: "Auth Flow",
+        workspace_root: ws,
+      },
+    });
+    const sectionPayload = JSON.parse(
+      String((sectionRes.content[0] as { text?: string }).text)
+    ) as { section: string; content: string; sha256: string };
+    assert.equal(sectionPayload.section, "Auth Flow");
+    assert.ok(sectionPayload.content.includes("JWT with rotating refresh tokens"));
+    assert.equal(sectionPayload.sha256, outline.sha256);
+
+    // 5. Test execute(op="design_system.check")
+    const checkFailRes = await client.callTool({
+      name: "execute",
+      arguments: {
+        workspace_root: ws,
+        ops: [
+          {
+            op: "design_system.check",
+            system_slug: "acme",
+            content: '<button style={{ color: "#2563EB", borderColor: "#ff0000" }} />',
+            hex_colors: ["#123456"],
+          },
+        ],
+      },
+    });
+    const checkFail = JSON.parse(
+      String((checkFailRes.content[0] as { text?: string }).text)
+    ) as {
+      results: Array<{
+        op: string;
+        ok: boolean;
+        matched_tokens: Array<{ token: string; input: string; value: string }>;
+        violations: Array<{ type: string; value: string }>;
+      }>;
+    };
+    const c0 = checkFail.results[0]!;
+    assert.equal(c0.op, "design_system.check");
+    assert.equal(c0.ok, false);
+    assert.ok(c0.matched_tokens.some((m) => m.token === "color.primary"));
+    assert.ok(c0.violations.some((v) => v.value === "#123456"));
+    assert.ok(c0.violations.some((v) => v.value === "#FF0000"));
+
+    const checkOkRes = await client.callTool({
+      name: "execute",
+      arguments: {
+        workspace_root: ws,
+        ops: [
+          {
+            op: "design_system.check",
+            system_slug: "acme",
+            tokens_used: ["color.primary"],
+            hex_colors: ["#2563EB"],
+          },
+        ],
+      },
+    });
+    const checkOk = JSON.parse(String((checkOkRes.content[0] as { text?: string }).text)) as {
+      results: Array<{ ok: boolean; violations: unknown[] }>;
+    };
+    assert.equal(checkOk.results[0]?.ok, true);
+    assert.equal(checkOk.results[0]?.violations.length, 0);
+
+    // 6. Test memory://stats resource & search(target="stats")
+    const statsSearchRes = await client.callTool({
+      name: "search",
+      arguments: { target: "stats" },
+    });
+    const statsSearch = JSON.parse(
+      String((statsSearchRes.content[0] as { text?: string }).text)
+    ) as {
+      token_metrics: { ops_count: number; bytes_written: number; estimated_tokens_saved: number };
+    };
+    assert.ok(statsSearch.token_metrics.ops_count >= 1);
+    assert.ok(statsSearch.token_metrics.bytes_written > 0);
+
+    const statsResource = await client.readResource({ uri: "memory://stats" });
+    const statsResJson = JSON.parse(String((statsResource.contents[0] as { text?: string }).text)) as {
+      token_metrics: { ops_count: number };
+    };
+    assert.ok(statsResJson.token_metrics.ops_count >= 1);
+  } finally {
+    await client.close();
+  }
+
+  // 7. Test mcp2-connect --doctor includes database_stats.token_metrics
+  const docRun = spawnSync(
+    process.execPath,
+    [path.join(settings.packageRoot, "dist", "bootstrap.js"), "--doctor", "--db", dbPath],
+    { encoding: "utf8" }
+  );
+  assert.equal(docRun.status, 0);
+  const doctorOut = JSON.parse(docRun.stdout) as {
+    database_stats: { ok: boolean; token_metrics?: { ops_count: number } };
+  };
+  assert.equal(doctorOut.database_stats.ok, true);
+  assert.ok((doctorOut.database_stats.token_metrics?.ops_count ?? 0) >= 1);
 });

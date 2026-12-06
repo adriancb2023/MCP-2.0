@@ -51,7 +51,27 @@ export interface RecordKnowledgeInput {
   badExample?: string | null;
   goodExample?: string | null;
   verifiedWith?: string | null;
+  sourceRef?: string | null;
+  ttlDays?: number | null;
   tags?: string[] | null;
+}
+
+export function isKbRowStale(
+  row: DbRow,
+  maxAgeDays?: number | null
+): { stale: boolean; ageDays: number } {
+  const updatedMs = Date.parse(String(row.updated_at ?? row.created_at ?? ""));
+  const ageDays = Number.isFinite(updatedMs)
+    ? Math.max(0, (Date.now() - updatedMs) / 86_400_000)
+    : 0;
+  const ttl =
+    typeof row.ttl_days === "number" && Number.isFinite(row.ttl_days)
+      ? row.ttl_days
+      : null;
+  const expiredTtl = ttl !== null && ageDays > ttl;
+  const expiredMaxAge =
+    typeof maxAgeDays === "number" && Number.isFinite(maxAgeDays) && ageDays > maxAgeDays;
+  return { stale: expiredTtl || expiredMaxAge, ageDays };
 }
 
 export function formatKbRow(
@@ -70,6 +90,8 @@ export function formatKbRow(
     root_cause: row.root_cause ?? null,
     solution: row.solution,
     verified_with: row.verified_with ?? null,
+    source_ref: row.source_ref ?? null,
+    ttl_days: row.ttl_days ?? null,
     tags: loadJsonList(row.tags_json as string | null),
     times_reused: row.times_reused,
   };
@@ -126,6 +148,12 @@ export class CodeKnowledgeBase {
     );
     const now = utcNow();
 
+    const ttlDays =
+      typeof input.ttlDays === "number" && Number.isFinite(input.ttlDays) && input.ttlDays > 0
+        ? Math.round(input.ttlDays)
+        : null;
+    const sourceRef = input.sourceRef?.trim() || null;
+
     return this.db.transaction(() => {
       if (originPid) {
         const stack = [normLang, normFw].filter((x): x is string => Boolean(x));
@@ -148,6 +176,8 @@ export class CodeKnowledgeBase {
                  bad_example = COALESCE(?, bad_example),
                  good_example = COALESCE(?, good_example),
                  verified_with = COALESCE(?, verified_with),
+                 source_ref = COALESCE(?, source_ref),
+                 ttl_days = COALESCE(?, ttl_days),
                  tags_json = ?,
                  times_reused = times_reused + 1,
                  last_reused_at = ?,
@@ -162,6 +192,8 @@ export class CodeKnowledgeBase {
             input.badExample ?? null,
             input.goodExample ?? null,
             input.verifiedWith ?? null,
+            sourceRef,
+            ttlDays,
             dumpJson(mergedTags),
             now,
             now,
@@ -176,9 +208,9 @@ export class CodeKnowledgeBase {
           `INSERT INTO code_knowledge (
              id, origin_project_id, scope, kind, language, framework, severity,
              title, symptom, root_cause, solution, bad_example, good_example,
-             verified_with, tags_json, dedup_hash, times_reused, last_reused_at,
+             verified_with, source_ref, ttl_days, tags_json, dedup_hash, times_reused, last_reused_at,
              created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)`
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)`
         )
         .run(
           entryId,
@@ -195,6 +227,8 @@ export class CodeKnowledgeBase {
           input.badExample ?? null,
           input.goodExample ?? null,
           input.verifiedWith ?? null,
+          sourceRef,
+          ttlDays,
           dumpJson(normTags),
           dedupHash,
           now,

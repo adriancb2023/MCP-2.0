@@ -86,7 +86,7 @@ export async function main(argv = process.argv.slice(2)) {
                 res.end(JSON.stringify({
                     status: "ok",
                     server: "mcp2-core",
-                    version: "0.2.0",
+                    version: "0.3.0",
                     transport: "streamable-http",
                     auth_required: Boolean(bearerToken),
                 }));

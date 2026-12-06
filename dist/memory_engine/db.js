@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { DEFAULT_BLOCKED_PATHS, getHarnessPreset, isManagedOutputExtension, MANAGED_OUTPUT_EXTENSIONS, normalizeExtList, normalizePathPatternList, } from "../file_policy.js";
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
     version INTEGER PRIMARY KEY,
@@ -57,6 +57,8 @@ CREATE TABLE IF NOT EXISTS code_knowledge (
     bad_example TEXT,
     good_example TEXT,
     verified_with TEXT,
+    source_ref TEXT,
+    ttl_days INTEGER,
     tags_json TEXT NOT NULL DEFAULT '[]',
     dedup_hash TEXT UNIQUE,
     times_reused INTEGER NOT NULL DEFAULT 0,
@@ -307,6 +309,15 @@ END;
 CREATE TRIGGER IF NOT EXISTS trg_ds_ad AFTER DELETE ON design_system_entries BEGIN
     DELETE FROM design_system_fts WHERE entry_id = OLD.id;
 END;
+
+CREATE TABLE IF NOT EXISTS token_metrics (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    ops_count INTEGER NOT NULL DEFAULT 0,
+    bytes_input_vars INTEGER NOT NULL DEFAULT 0,
+    bytes_written INTEGER NOT NULL DEFAULT 0,
+    estimated_tokens_saved INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
 `;
 export function utcNow() {
     return new Date().toISOString();
@@ -391,6 +402,7 @@ export class Database {
     initSchema() {
         this.conn.exec(SCHEMA_SQL);
         this.migrateWorkspacePrefsColumns();
+        this.migrateCodeKnowledgeColumns();
         const row = this.conn.prepare("SELECT MAX(version) AS v FROM schema_meta").get();
         const current = row?.v ?? 0;
         if (current < 5) {
@@ -470,6 +482,15 @@ export class Database {
             if (!cols.has(col)) {
                 this.conn.exec(`ALTER TABLE workspace_prefs ADD COLUMN ${col} ${def};`);
             }
+        }
+    }
+    migrateCodeKnowledgeColumns() {
+        const cols = new Set(this.conn.prepare("PRAGMA table_info(code_knowledge)").all().map((c) => c.name));
+        if (!cols.has("source_ref")) {
+            this.conn.exec("ALTER TABLE code_knowledge ADD COLUMN source_ref TEXT;");
+        }
+        if (!cols.has("ttl_days")) {
+            this.conn.exec("ALTER TABLE code_knowledge ADD COLUMN ttl_days INTEGER;");
         }
     }
     txDepth = 0;
@@ -618,6 +639,48 @@ export class Database {
            updated_at = excluded.updated_at`)
             .run(opts.projectId, opts.workspaceRoot, harnessProfile, docsDir, dumpJson(managedExts), dumpJson(blockedExts), dumpJson(allowedPaths), dumpJson(blockedPaths), preferredFormat, autoCapture ? 1 : 0, configured ? 1 : 0, configuredAt, now);
         return this.getWorkspacePrefs(opts.projectId);
+    }
+    recordTokenMetrics(bytesInputVars, bytesWritten) {
+        const cleanIn = Math.max(0, Math.round(bytesInputVars));
+        const cleanOut = Math.max(0, Math.round(bytesWritten));
+        const tokensSaved = Math.max(0, Math.round((cleanOut - cleanIn) / 4));
+        const now = utcNow();
+        this.conn
+            .prepare(`INSERT INTO token_metrics (id, ops_count, bytes_input_vars, bytes_written, estimated_tokens_saved, updated_at)
+         VALUES (1, 1, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           ops_count = token_metrics.ops_count + 1,
+           bytes_input_vars = token_metrics.bytes_input_vars + excluded.bytes_input_vars,
+           bytes_written = token_metrics.bytes_written + excluded.bytes_written,
+           estimated_tokens_saved = token_metrics.estimated_tokens_saved + excluded.estimated_tokens_saved,
+           updated_at = excluded.updated_at`)
+            .run(cleanIn, cleanOut, tokensSaved, now);
+    }
+    getTokenMetrics() {
+        const row = this.conn
+            .prepare("SELECT * FROM token_metrics WHERE id = 1")
+            .get();
+        if (!row) {
+            return {
+                ops_count: 0,
+                bytes_input_vars: 0,
+                bytes_written: 0,
+                estimated_tokens_saved: 0,
+                savings_ratio: 0,
+                updated_at: null,
+            };
+        }
+        const written = Number(row.bytes_written ?? 0);
+        const inputBytes = Number(row.bytes_input_vars ?? 0);
+        const ratio = written > 0 ? Number(((written - inputBytes) / written).toFixed(3)) : 0;
+        return {
+            ops_count: Number(row.ops_count ?? 0),
+            bytes_input_vars: inputBytes,
+            bytes_written: written,
+            estimated_tokens_saved: Number(row.estimated_tokens_saved ?? 0),
+            savings_ratio: ratio,
+            updated_at: row.updated_at ?? null,
+        };
     }
     close() {
         this.conn.close();

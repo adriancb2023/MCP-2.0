@@ -497,6 +497,148 @@ export class DesignSystemStore {
         }
         throw new Error("Specify `id` or `system_slug` to delete.");
     }
+    checkCompliance(opts = {}) {
+        const sys = this.resolveTargetSystem(opts.systemSlug ?? null);
+        if (!sys) {
+            return {
+                ok: true,
+                system_slug: null,
+                matched_tokens: [],
+                violations: [],
+                warnings: [
+                    {
+                        type: "no_design_system",
+                        value: "",
+                        message: "No active design system loaded in SQLite.",
+                    },
+                ],
+            };
+        }
+        const entries = this.listEntries({
+            systemSlug: String(sys.slug),
+            status: "active",
+            detailLevel: "full",
+            limit: 200,
+        });
+        const normalizeHex = (raw) => {
+            const m = raw.trim().match(/^#([0-9A-Fa-f]{3}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$/);
+            if (!m)
+                return null;
+            const hex = m[1];
+            if (hex.length === 3) {
+                return `#${hex[0]}${hex[0]}${hex[1]}${hex[1]}${hex[2]}${hex[2]}`.toUpperCase();
+            }
+            return `#${hex.toUpperCase()}`;
+        };
+        const hexIndex = new Map();
+        const tokenIndex = new Map();
+        for (const entry of entries) {
+            const entryId = String(entry.id);
+            const tokens = entry.tokens && typeof entry.tokens === "object"
+                ? entry.tokens
+                : {};
+            for (const [k, v] of Object.entries(tokens)) {
+                const valStr = typeof v === "object" ? JSON.stringify(v) : String(v);
+                const normKey = k.trim().toLowerCase();
+                const cssVar = `--${normKey.replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "")}`;
+                const rec = { token: k, value: valStr, entry_id: entryId };
+                tokenIndex.set(normKey, rec);
+                tokenIndex.set(cssVar, rec);
+                const normHex = normalizeHex(valStr);
+                if (normHex && !hexIndex.has(normHex)) {
+                    hexIndex.set(normHex, rec);
+                }
+            }
+        }
+        const rawText = [opts.content ?? "", ...(opts.classes ?? [])].join("\n");
+        const hexCandidates = new Set();
+        for (const h of opts.hexColors ?? []) {
+            const norm = normalizeHex(String(h));
+            if (norm)
+                hexCandidates.add(norm);
+        }
+        for (const m of rawText.matchAll(/#(?:[0-9A-Fa-f]{3}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})\b/g)) {
+            const norm = normalizeHex(m[0]);
+            if (norm)
+                hexCandidates.add(norm);
+        }
+        const tokenCandidates = new Set();
+        for (const t of opts.tokensUsed ?? []) {
+            const clean = String(t).trim().toLowerCase();
+            if (clean)
+                tokenCandidates.add(clean);
+        }
+        for (const m of rawText.matchAll(/var\((--[A-Za-z0-9_-]+)\)/g)) {
+            if (m[1])
+                tokenCandidates.add(m[1].toLowerCase());
+        }
+        const matchedTokens = [];
+        const violations = [];
+        const warnings = [];
+        for (const hex of hexCandidates) {
+            const found = hexIndex.get(hex);
+            if (found) {
+                matchedTokens.push({ input: hex, ...found });
+            }
+            else {
+                violations.push({
+                    type: "unregistered_hex",
+                    value: hex,
+                    message: `Color ${hex} is not registered in design system '${String(sys.slug)}' tokens.`,
+                });
+            }
+        }
+        for (const tok of tokenCandidates) {
+            const found = tokenIndex.get(tok);
+            if (found) {
+                matchedTokens.push({ input: tok, ...found });
+            }
+            else {
+                warnings.push({
+                    type: "unknown_token",
+                    value: tok,
+                    message: `Token '${tok}' was not found in design system '${String(sys.slug)}'.`,
+                });
+            }
+        }
+        const compLower = (opts.component ?? "").trim().toLowerCase();
+        const classesLower = (opts.classes ?? []).map((c) => c.toLowerCase());
+        for (const entry of entries) {
+            const titleLower = String(entry.title ?? "").toLowerCase();
+            const entryTags = Array.isArray(entry.tags) ? entry.tags.map((t) => String(t).toLowerCase()) : [];
+            const matchesComp = compLower &&
+                (titleLower.includes(compLower) || entryTags.some((t) => t === compLower));
+            if (!matchesComp)
+                continue;
+            const dosDonts = entry.dos_donts;
+            for (const rule of dosDonts?.dont ?? []) {
+                const quoted = [...String(rule).matchAll(/`([^`]+)`/g)].map((m) => m[1].toLowerCase());
+                const hitTerm = quoted.find((q) => rawText.toLowerCase().includes(q) || classesLower.some((c) => c.includes(q)));
+                if (hitTerm) {
+                    violations.push({
+                        type: "dont_rule_violation",
+                        value: hitTerm,
+                        message: `${String(entry.title)}: ${rule}`,
+                    });
+                }
+                else {
+                    warnings.push({
+                        type: "component_dont_reminder",
+                        value: String(entry.title),
+                        entry_id: String(entry.id),
+                        message: rule,
+                    });
+                }
+            }
+        }
+        return {
+            ok: violations.length === 0,
+            system_slug: String(sys.slug),
+            matched_tokens: matchedTokens,
+            violations,
+            warnings,
+        };
+    }
     exportBundle(opts = {}) {
         const sys = this.resolveTargetSystem(opts.systemSlug ?? null);
         if (!sys) {

@@ -360,7 +360,7 @@ test("Database migrates schema v5 -> v6 preserving embeddings and allowing desig
       .prepare("SELECT MAX(version) AS v FROM schema_meta")
       .get() as { v: number };
     assert.equal(versionRow.v, SCHEMA_VERSION);
-    assert.equal(SCHEMA_VERSION, 6);
+    assert.ok(SCHEMA_VERSION >= 6);
 
     const existingEmb = db.conn
       .prepare("SELECT entry_id, source_table, content_hash FROM embeddings WHERE entry_id = 'mem_legacy_1'")

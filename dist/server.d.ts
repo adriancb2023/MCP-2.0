@@ -29,6 +29,6 @@ export interface MCP2Context {
     skillsCatalog: SkillCatalog | null;
 }
 export declare function createContext(overrides?: SettingsOverrides): Promise<MCP2Context>;
-/** Trim trailing `global_rules` and `hits` when serialized search payload exceeds `maxChars`. */
+/** Trim trailing arrays when serialized search payload exceeds `maxChars`. */
 export declare function enforceSearchBudget(payload: Record<string, unknown>, maxChars: number): Record<string, unknown>;
 export declare function createMcpServer(ctx: MCP2Context): McpServer;

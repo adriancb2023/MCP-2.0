@@ -403,6 +403,7 @@ export async function main(argv = process.argv.slice(2)) {
                     code_knowledge: knowledge,
                     global_rules: globalRules,
                     knowledge_links: links,
+                    token_metrics: roDb.getTokenMetrics(),
                 };
             }
             finally {

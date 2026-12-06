@@ -72,6 +72,34 @@ export declare class DesignSystemStore {
         deleted: number;
         target: string;
     };
+    checkCompliance(opts?: {
+        systemSlug?: string | null;
+        component?: string | null;
+        content?: string | null;
+        hexColors?: string[] | null;
+        tokensUsed?: string[] | null;
+        classes?: string[] | null;
+    }): {
+        ok: boolean;
+        system_slug: string | null;
+        matched_tokens: Array<{
+            input: string;
+            token: string;
+            value: string;
+            entry_id: string;
+        }>;
+        violations: Array<{
+            type: string;
+            value: string;
+            message: string;
+        }>;
+        warnings: Array<{
+            type: string;
+            value: string;
+            entry_id?: string;
+            message: string;
+        }>;
+    };
     exportBundle(opts?: {
         systemSlug?: string | null;
         fmt?: "yaml" | "md";
