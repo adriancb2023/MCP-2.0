@@ -1498,3 +1498,139 @@ test("factory-product-pass: typed business_decision auto-capture on product temp
     await client.close();
   }
 });
+
+test("factory-arch-pass: typed structural_decision auto-capture on architecture template, arch-pass/arch-pass-agent context & required rules", async () => {
+  const ws = makeTempDir("mcp2-arch-ws-");
+  const dataDir = makeTempDir("mcp2-arch-data-");
+  const dbPath = path.join(dataDir, "memory.db");
+  fs.mkdirSync(path.join(ws, ".factory", "config"), { recursive: true });
+  fs.mkdirSync(path.join(ws, "core", "templates"), { recursive: true });
+  fs.writeFileSync(path.join(ws, ".factory", "config", "mcp.yaml"), "profiles: {}\n", "utf8");
+  fs.writeFileSync(
+    path.join(ws, "core", "templates", "architecture.md.eta"),
+    "# <%= it.title %>\n\nMode: <%= it.mode %>\n",
+    "utf8"
+  );
+
+  const settings = loadSettings({ dbPath });
+  const cliJs = path.join(settings.packageRoot, "dist", "cli.js");
+  const client = new Client({ name: "hv2-arch-e2e", version: "0.3.1" });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [cliJs, "--transport", "stdio", "--db", dbPath, "--workspace", ws],
+  });
+  await client.connect(transport);
+  try {
+    const execRes = await client.callTool({
+      name: "execute",
+      arguments: {
+        workspace_root: ws,
+        ops: [
+          {
+            op: "rule.upsert",
+            rule_key: "r-arch-req",
+            title: "Strict Module Boundaries",
+            instruction: "Domain modules must not import infrastructure adapters directly.",
+            enforcement: "required",
+            applies_to_harnesses: ["aidlc"],
+          },
+          {
+            op: "memory.upsert",
+            kind: "context",
+            title: "Brownfield codebase map",
+            summary: "Existing Express API + Prisma PostgreSQL schema.",
+          },
+          { op: "design_system.configure", name: "Acme", slug: "acme" },
+          {
+            op: "design_system.upsert",
+            system_slug: "acme",
+            category: "color",
+            title: "Brand Ink",
+            tokens: { "color.ink": "#111827" },
+          },
+          {
+            op: "doc.create",
+            template: "architecture",
+            path: "@docs/architecture.md",
+            vars: {
+              title: "Modular Monolith Architecture",
+              mode: "brownfield",
+              tech_stack: [
+                { layer: "API", tech: "Fastify" },
+                { layer: "DB", tech: "PostgreSQL" },
+              ],
+              components: [
+                { name: "billing", owns: "invoices & ledger", delta: "new" },
+                { name: "auth", owns: "JWT sessions", delta: "modified" },
+              ],
+              boundary_rules: ["billing -> auth via port interface only"],
+              interfaces: ["POST /api/invoices"],
+              data_models: ["invoices(id, tenant_id, total_cents)"],
+              cookbook_patterns: ["outbox-pattern"],
+              chosen_shape_rationale: "Minimal operational overhead for single team.",
+              last_run: "r-arch-1",
+            },
+          },
+        ],
+      },
+    });
+    assert.notEqual(execRes.isError, true);
+    const execPayload = JSON.parse(String((execRes.content[0] as { text?: string }).text)) as {
+      results: Array<{ op: string; captured_memory_ids?: string[] }>;
+    };
+    const docCreateRes = execPayload.results.find((r) => r.op === "doc.create");
+    assert.equal(docCreateRes?.captured_memory_ids?.length, 1);
+
+    for (const stage of ["arch-pass", "arch-pass-agent"] as const) {
+      const res = await client.callTool({
+        name: "search",
+        arguments: {
+          target: "stage_bundle",
+          stage,
+          ui: true,
+          query: "completely unrelated keywords",
+          workspace_root: ws,
+        },
+      });
+      const bundle = JSON.parse(String((res.content[0] as { text?: string }).text)) as {
+        stage: string;
+        global_rules: Array<{ rule_key: string }>;
+        active_decisions: Array<{ kind: string; title: string; tags?: string[] }>;
+        design_tokens: unknown[];
+      };
+      assert.equal(bundle.stage, stage);
+      assert.ok(bundle.global_rules.some((r) => r.rule_key === "r-arch-req"));
+      assert.equal(bundle.design_tokens.length, 0);
+      assert.ok(bundle.active_decisions.some((d) => d.kind === "context" && d.title === "Brownfield codebase map"));
+      const archMem = bundle.active_decisions.find((d) => d.title === "Modular Monolith Architecture");
+      assert.ok(archMem);
+      assert.equal(archMem?.kind, "structural_decision");
+      assert.ok(archMem?.tags?.includes("architecture"));
+      assert.ok(archMem?.tags?.includes("brownfield"));
+      assert.ok(archMem?.tags?.includes("r-arch-1"));
+    }
+
+    const fullRes = await client.callTool({
+      name: "search",
+      arguments: {
+        target: "memory",
+        query: "Modular Monolith Architecture",
+        detail_level: "full",
+        workspace_root: ws,
+      },
+    });
+    const fullPayload = JSON.parse(String((fullRes.content[0] as { text?: string }).text)) as {
+      hits: Array<{ title: string; details?: string }>;
+    };
+    const hit = fullPayload.hits.find((h) => h.title === "Modular Monolith Architecture");
+    assert.ok(hit?.details?.includes("API: Fastify"));
+    assert.ok(hit?.details?.includes("billing (invoices & ledger / new)"));
+    assert.ok(hit?.details?.includes("boundary_rules:"));
+    assert.ok(hit?.details?.includes("interfaces:"));
+    assert.ok(hit?.details?.includes("data_models:"));
+    assert.ok(hit?.details?.includes("cookbook_patterns:"));
+    assert.ok(hit?.details?.includes("chosen_shape_rationale:"));
+  } finally {
+    await client.close();
+  }
+});

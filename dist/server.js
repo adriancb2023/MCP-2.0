@@ -869,7 +869,8 @@ const STAGE_MEMORY_KINDS = {
     "product-pass-agent": ["business_decision", "structural_decision", "convention"],
     "story-writer": ["business_decision", "structural_decision", "convention"],
     "design-pass": ["business_decision", "structural_decision", "convention"],
-    "arch-pass": ["business_decision", "structural_decision", "convention"],
+    "arch-pass": ["business_decision", "structural_decision", "convention", "context"],
+    "arch-pass-agent": ["business_decision", "structural_decision", "convention", "context"],
     "workspace-scout": ["business_decision", "structural_decision", "convention", "context"],
     "requirements-analyst": ["business_decision", "structural_decision", "convention", "context"],
     "reverse-engineer": ["context", "structural_decision", "convention"],
@@ -891,6 +892,8 @@ const REQUIRE_MANDATORY_RULES_STAGES = new Set([
     "product-pass",
     "product-pass-agent",
     "story-writer",
+    "arch-pass",
+    "arch-pass-agent",
 ]);
 const UI_DESIGN_STAGES = new Set([
     "design-pass",
@@ -1256,6 +1259,7 @@ export function createMcpServer(ctx) {
                 "story-writer",
                 "design-pass",
                 "arch-pass",
+                "arch-pass-agent",
                 "workspace-scout",
                 "requirements-analyst",
                 "reverse-engineer",

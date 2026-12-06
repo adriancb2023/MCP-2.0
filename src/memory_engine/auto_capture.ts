@@ -214,6 +214,84 @@ export class AutoCapture {
       }
     }
 
+    if (opts.template === "architecture") {
+      const v = opts.variables;
+      const title =
+        String(v.title ?? "").trim() || path.basename(opts.relPath, path.extname(opts.relPath));
+      const mode = String(v.mode ?? "").trim();
+      const lastRun = String(v.last_run ?? "").trim();
+      const rationale = String(v.chosen_shape_rationale ?? "").trim();
+
+      const techSummary = Array.isArray(v.tech_stack)
+        ? v.tech_stack
+            .slice(0, 8)
+            .map((raw) => {
+              if (typeof raw === "string") return raw.trim();
+              if (!raw || typeof raw !== "object") return "";
+              const t = raw as Record<string, unknown>;
+              const layer = String(t.layer ?? "").trim();
+              const tech = String(t.tech ?? t.choice ?? t.name ?? "").trim();
+              return [layer, tech].filter(Boolean).join(": ");
+            })
+            .filter(Boolean)
+            .join("; ")
+        : formatCaptureField("tech_stack", v.tech_stack)?.replace(/^tech_stack:\s*/, "") ?? "";
+
+      const compSummary = Array.isArray(v.components)
+        ? v.components
+            .slice(0, 10)
+            .map((raw) => {
+              if (typeof raw === "string") return raw.trim();
+              if (!raw || typeof raw !== "object") return "";
+              const c = raw as Record<string, unknown>;
+              const name = String(c.name ?? "").trim();
+              const owns = String(c.owns ?? "").trim();
+              const delta = String(c.delta ?? "").trim();
+              const meta = [owns, delta].filter(Boolean).join(" / ");
+              return [name, meta ? `(${meta})` : ""].filter(Boolean).join(" ");
+            })
+            .filter(Boolean)
+            .join("; ")
+        : formatCaptureField("components", v.components)?.replace(/^components:\s*/, "") ?? "";
+
+      const summaryParts = [
+        mode ? `mode=${mode}` : "",
+        rationale || (techSummary ? `stack=${techSummary}` : ""),
+      ].filter(Boolean);
+      const summary = summaryParts.join(" | ") || `Architecture: ${title}`;
+
+      const detailLines = [
+        mode ? `mode: ${mode}` : null,
+        techSummary ? `tech_stack: ${techSummary}` : null,
+        compSummary ? `components: ${compSummary}` : null,
+        formatCaptureField("boundary_rules", v.boundary_rules),
+        formatCaptureField("interfaces", v.interfaces),
+        formatCaptureField("data_models", v.data_models),
+        formatCaptureField("cookbook_patterns", v.cookbook_patterns),
+        rationale ? `chosen_shape_rationale: ${rationale}` : null,
+      ].filter((x): x is string => Boolean(x));
+
+      const rawTags = Array.isArray(v.tags) ? v.tags.map((t) => String(t)) : [];
+      const archTags = Array.from(
+        new Set(["architecture", mode, lastRun, ...rawTags].filter(Boolean))
+      );
+
+      const res = this.memory.upsert({
+        projectId: opts.projectId,
+        kind: "structural_decision",
+        title,
+        summary: summary.slice(0, 400),
+        details: detailLines.length > 0 ? detailLines.join("\n").slice(0, 2000) : null,
+        tags: archTags,
+        sourceFiles: [opts.relPath],
+        projectRoot: path.resolve(opts.workspaceRoot),
+      });
+      capturedIds.push(res.id);
+      if (capturedIds.length > 0) {
+        return capturedIds;
+      }
+    }
+
     const lower = opts.relPath.toLowerCase();
     if (lower.endsWith(".yaml") || lower.endsWith(".yml")) {
       capturedIds.push(
