@@ -781,8 +781,14 @@ test("v0.3.1 optimizations: auto-config .factory/config/mcp.yaml without onboard
   const dataDir = makeTempDir("mcp2-v031-data-");
   const dbPath = path.join(dataDir, "memory.db");
   fs.mkdirSync(path.join(ws, ".factory", "config"), { recursive: true });
+  fs.mkdirSync(path.join(ws, "core", "templates"), { recursive: true });
   fs.mkdirSync(path.join(ws, "aidlc-docs"), { recursive: true });
   fs.writeFileSync(path.join(ws, ".factory", "config", "mcp.yaml"), "profiles: {}\n", "utf8");
+  fs.writeFileSync(
+    path.join(ws, "core", "templates", "questions.md.eta"),
+    "# Questions\n\n## Ronda <%= it.round %>\n<%= it.first_q %>\n",
+    "utf8"
+  );
   fs.writeFileSync(
     path.join(ws, "aidlc-docs", "architecture.md"),
     "---\nstatus: Accepted\n---\n\n# Arch\n\n## API\nREST + WebSockets.\n",
@@ -1130,7 +1136,7 @@ test("factory-spec improvements: required rules + pitfalls fallback in stage_bun
     const createSpecPayload = JSON.parse(
       String((createSpecRes.content[0] as { text?: string }).text)
     ) as { results: Array<{ captured_memory_ids?: string[] }> };
-    assert.ok((createSpecPayload.results[0]?.captured_memory_ids?.length ?? 0) >= 2);
+    assert.equal(createSpecPayload.results[0]?.captured_memory_ids?.length, 1);
 
     // 4. Subsequent product-pass inherits the spec business_decision automatically
     const productBundleRes = await client.callTool({
@@ -1178,6 +1184,169 @@ test("factory-spec improvements: required rules + pitfalls fallback in stage_bun
     assert.ok(fullSpecHit?.details?.includes("approaches:"));
     assert.ok(fullSpecHit?.details?.includes("anti_goals:"));
     assert.ok(fullSpecHit?.details?.includes("agent_defaults:"));
+  } finally {
+    await client.close();
+  }
+});
+
+test("token-saver round: UI_DESIGN_STAGES gating, builder-check required rules, excerpt_paths pruning & questions skip auto-capture", async () => {
+  // 1. enforceSearchBudget prunes excerpts before outlines/pitfalls/global_rules
+  const budgetRes = enforceSearchBudget(
+    {
+      global_rules: [{ rule_key: "r-req", title: "Required" }],
+      pitfalls: [{ id: "ck_1", title: "Critical Pitfall", severity: "critical" }],
+      outlines: {
+        "aidlc-docs/spec.md": { frontmatter: null, sections: [{ level: 2, title: "Intent", line: 1, end_line: 3 }] },
+      },
+      excerpts: {
+        "aidlc-docs/a.md": "A".repeat(700),
+        "aidlc-docs/b.md": "B".repeat(700),
+      },
+    },
+    450
+  ) as {
+    global_rules: unknown[];
+    pitfalls: unknown[];
+    excerpts_truncated?: boolean;
+    budget_truncated?: boolean;
+    excerpts?: Record<string, string>;
+  };
+  assert.equal(budgetRes.excerpts_truncated, true);
+  assert.equal(budgetRes.budget_truncated, true);
+  assert.equal(budgetRes.global_rules.length, 1);
+  assert.equal(budgetRes.pitfalls.length, 1);
+
+  const ws = makeTempDir("mcp2-tsaver-ws-");
+  const dataDir = makeTempDir("mcp2-tsaver-data-");
+  const dbPath = path.join(dataDir, "memory.db");
+  fs.mkdirSync(path.join(ws, ".factory", "config"), { recursive: true });
+  fs.mkdirSync(path.join(ws, "core", "templates"), { recursive: true });
+  fs.mkdirSync(path.join(ws, "aidlc-docs"), { recursive: true });
+  fs.writeFileSync(path.join(ws, ".factory", "config", "mcp.yaml"), "profiles: {}\n", "utf8");
+  fs.writeFileSync(
+    path.join(ws, "core", "templates", "questions.md.eta"),
+    "# Questions\n\n## Ronda <%= it.round %>\n<%= it.first_q %>\n",
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(ws, "aidlc-docs", "notes.md"),
+    `---\nstatus: Draft\n---\n\n${"Body line.\n".repeat(200)}`,
+    "utf8"
+  );
+
+  const settings = loadSettings({ dbPath });
+  const cliJs = path.join(settings.packageRoot, "dist", "cli.js");
+  const client = new Client({ name: "hv2-tsaver-e2e", version: "0.3.1" });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [cliJs, "--transport", "stdio", "--db", dbPath, "--workspace", ws],
+  });
+  await client.connect(transport);
+  try {
+    // Seed required rule + design system + questions doc (should NOT auto-capture)
+    const qRes = await client.callTool({
+      name: "execute",
+      arguments: {
+        workspace_root: ws,
+        ops: [
+          {
+            op: "rule.upsert",
+            rule_key: "r-builder-req",
+            title: "Verify build before ship",
+            instruction: "Always verify build.",
+            enforcement: "required",
+            applies_to_harnesses: ["aidlc"],
+          },
+          { op: "design_system.configure", name: "Acme", slug: "acme" },
+          {
+            op: "design_system.upsert",
+            system_slug: "acme",
+            category: "color",
+            title: "Primary Blue",
+            tokens: { "color.primary": "#2563EB" },
+          },
+          {
+            op: "doc.create",
+            template: "questions",
+            path: "@docs/runs/r1/questions/spec.md",
+            vars: { round: 1, first_q: "Scope?" },
+          },
+        ],
+      },
+    });
+    const qPayload = JSON.parse(String((qRes.content[0] as { text?: string }).text)) as {
+      results: Array<{ op: string; captured_memory_ids?: string[] }>;
+    };
+    const qCreate = qPayload.results.find((r) => r.op === "doc.create");
+    assert.equal(qCreate?.captured_memory_ids?.length ?? 0, 0);
+
+    // 2. ui=true in spec/plan skips design_tokens; ui=true in code-generator includes design_tokens
+    const specBundle = JSON.parse(
+      String(
+        (
+          (
+            await client.callTool({
+              name: "search",
+              arguments: {
+                target: "stage_bundle",
+                stage: "spec",
+                ui: true,
+                query: "Primary",
+                excerpt_paths: ["@docs/notes.md"],
+                workspace_root: ws,
+              },
+            })
+          ).content[0] as { text?: string }
+        ).text
+      )
+    ) as {
+      design_tokens: unknown[];
+      excerpts?: Record<string, string>;
+    };
+    assert.equal(specBundle.design_tokens.length, 0);
+    assert.ok(specBundle.excerpts?.["aidlc-docs/notes.md"]);
+    assert.equal(specBundle.excerpts?.["aidlc-docs/notes.md"]?.includes("status: Draft"), false);
+    assert.ok((specBundle.excerpts?.["aidlc-docs/notes.md"]?.length ?? 0) <= 1400);
+
+    const cgBundle = JSON.parse(
+      String(
+        (
+          (
+            await client.callTool({
+              name: "search",
+              arguments: {
+                target: "stage_bundle",
+                stage: "code-generator",
+                ui: true,
+                query: "Primary",
+                workspace_root: ws,
+              },
+            })
+          ).content[0] as { text?: string }
+        ).text
+      )
+    ) as { design_tokens: Array<{ title: string }> };
+    assert.ok(cgBundle.design_tokens.some((d) => d.title === "Primary Blue"));
+
+    // 3. builder-check guarantees required rules even with unrelated query
+    const builderBundle = JSON.parse(
+      String(
+        (
+          (
+            await client.callTool({
+              name: "search",
+              arguments: {
+                target: "stage_bundle",
+                stage: "builder-check",
+                query: "unrelated prompt words",
+                workspace_root: ws,
+              },
+            })
+          ).content[0] as { text?: string }
+        ).text
+      )
+    ) as { global_rules: Array<{ rule_key: string }> };
+    assert.ok(builderBundle.global_rules.some((r) => r.rule_key === "r-builder-req"));
   } finally {
     await client.close();
   }

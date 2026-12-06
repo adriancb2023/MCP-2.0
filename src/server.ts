@@ -1054,6 +1054,14 @@ const STAGE_MEMORY_KINDS: Record<string, string[]> = {
   "ship-agent": ["business_decision", "structural_decision"],
 };
 
+const UI_DESIGN_STAGES = new Set([
+  "design-pass",
+  "code-generator",
+  "build",
+  "reviewer-pool",
+  "review",
+]);
+
 const SEVERITY_RANK: Record<string, number> = {
   critical: 4,
   high: 3,
@@ -1112,13 +1120,22 @@ export function enforceSearchBudget(
     out.outlines !== null &&
     typeof out.outlines === "object" &&
     !Array.isArray(out.outlines);
+  const hasExcerpts =
+    out.excerpts !== null &&
+    typeof out.excerpts === "object" &&
+    !Array.isArray(out.excerpts);
 
-  if (arrayKeys.length === 0 && !hasOutlines) return out;
+  if (arrayKeys.length === 0 && !hasOutlines && !hasExcerpts) return out;
 
   const clones: Record<string, unknown[]> = {};
   for (const k of arrayKeys) {
     clones[k] = [...(out[k] as unknown[])];
   }
+  const excerptsClone: Record<string, string> | null = hasExcerpts
+    ? Object.fromEntries(
+        Object.entries(out.excerpts as Record<string, unknown>).map(([k, v]) => [k, String(v ?? "")])
+      )
+    : null;
   const outlinesClone: Record<
     string,
     { frontmatter?: unknown; sections?: Array<Record<string, unknown>> }
@@ -1141,15 +1158,26 @@ export function enforceSearchBudget(
 
   let omitted = 0;
   let outlinesTruncated = false;
+  let excerptsTruncated = false;
 
   const currentLength = (): number => {
     const candidatePayload: Record<string, unknown> = { ...out, ...clones };
+    if (excerptsClone) {
+      if (Object.keys(excerptsClone).length > 0) {
+        candidatePayload.excerpts = excerptsClone;
+      } else {
+        delete candidatePayload.excerpts;
+      }
+    }
     if (outlinesClone) {
       if (Object.keys(outlinesClone).length > 0) {
         candidatePayload.outlines = outlinesClone;
       } else {
         delete candidatePayload.outlines;
       }
+    }
+    if (excerptsTruncated) {
+      candidatePayload.excerpts_truncated = true;
     }
     if (outlinesTruncated) {
       candidatePayload.outlines_truncated = true;
@@ -1159,6 +1187,24 @@ export function enforceSearchBudget(
       candidatePayload.omitted_count = omitted;
     }
     return JSON.stringify(candidatePayload).length;
+  };
+
+  const pruneExcerptsOnce = (): boolean => {
+    if (!excerptsClone) return false;
+    const keys = Object.keys(excerptsClone);
+    if (keys.length === 0) return false;
+    const lastKey = keys[keys.length - 1]!;
+    const val = excerptsClone[lastKey] ?? "";
+    if (val.length > 500) {
+      excerptsClone[lastKey] = `${val.slice(0, Math.floor(val.length / 2))}...`;
+      omitted += 1;
+      excerptsTruncated = true;
+      return true;
+    }
+    delete excerptsClone[lastKey];
+    omitted += 1;
+    excerptsTruncated = true;
+    return true;
   };
 
   const pruneOutlinesOnce = (): boolean => {
@@ -1198,11 +1244,15 @@ export function enforceSearchBudget(
   };
 
   while (currentLength() > maxChars) {
-    // Trim design_tokens first, then prune outlines before touching pitfalls/global_rules.
+    // Trim design_tokens and excerpts first, then prune outlines before touching pitfalls/global_rules.
     const preOutlineKey = ["design_tokens"].find((k) => (clones[k]?.length ?? 0) > 1);
     if (preOutlineKey) {
       clones[preOutlineKey]!.pop();
       omitted += 1;
+      continue;
+    }
+
+    if (excerptsClone && Object.keys(excerptsClone).length > 0 && pruneExcerptsOnce()) {
       continue;
     }
 
@@ -1223,6 +1273,13 @@ export function enforceSearchBudget(
   for (const k of arrayKeys) {
     out[k] = clones[k];
   }
+  if (excerptsClone) {
+    if (Object.keys(excerptsClone).length > 0) {
+      out.excerpts = excerptsClone;
+    } else {
+      delete out.excerpts;
+    }
+  }
   if (outlinesClone) {
     if (Object.keys(outlinesClone).length > 0) {
       out.outlines = outlinesClone;
@@ -1232,6 +1289,9 @@ export function enforceSearchBudget(
   }
   if (Array.isArray(out.hits) && "total" in out) {
     out.total = (out.hits as unknown[]).length;
+  }
+  if (excerptsTruncated) {
+    out.excerpts_truncated = true;
   }
   if (outlinesTruncated) {
     out.outlines_truncated = true;
@@ -1422,6 +1482,7 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
         path: optionalString(),
         section: optionalString(),
         outline_paths: optionalStringArray(),
+        excerpt_paths: optionalStringArray(),
         kinds: optionalStringArray(),
         language: optionalString(),
         framework: optionalString(),
@@ -1672,7 +1733,8 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
           includeLinks: args.include_links,
           limit: ruleLimit,
         });
-        const isSpecStage = stage === "requirements-analyst" || stage === "spec";
+        const isSpecStage =
+          stage === "requirements-analyst" || stage === "spec" || stage === "builder-check";
         let globalRules = matchedRules;
         if (isSpecStage || (args.query.trim() && matchedRules.length === 0)) {
           const allActiveRules = ctx.rules.list({
@@ -1801,7 +1863,8 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
           }
         }
 
-        const includeDesign = Boolean(args.ui) || stage === "design-pass";
+        const includeDesign =
+          stage === "design-pass" || (Boolean(args.ui) && UI_DESIGN_STAGES.has(stage));
         let designTokens: unknown[] = [];
         if (includeDesign) {
           const dsRes = ctx.searchEngine.search({
@@ -1845,6 +1908,30 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
           if (Object.keys(outlines).length === 0) outlines = undefined;
         }
 
+        let excerpts: Record<string, string> | undefined;
+        if (wsRes.workspaceRoot && Array.isArray(args.excerpt_paths) && args.excerpt_paths.length > 0) {
+          const docsDir = String(boot?.prefs.docs_dir ?? "docs");
+          excerpts = {};
+          for (const rawP of args.excerpt_paths.slice(0, 2)) {
+            const cleanP = String(rawP ?? "").trim();
+            if (!cleanP) continue;
+            try {
+              const relP = resolveDocPath(cleanP, docsDir);
+              const absP = resolveSafePath(wsRes.workspaceRoot, relP);
+              if (!fs.existsSync(absP)) continue;
+              const rawDoc = fs.readFileSync(absP, "utf8");
+              const { bodyLines } = parseFrontmatterAndBody(rawDoc);
+              const bodyText = bodyLines.join("\n").trim();
+              if (!bodyText) continue;
+              excerpts[relP] =
+                bodyText.length <= 1400 ? bodyText : `${bodyText.slice(0, 1397)}...`;
+            } catch {
+              // Skip invalid or out-of-sandbox excerpt_paths safely without failing stage_bundle
+            }
+          }
+          if (Object.keys(excerpts).length === 0) excerpts = undefined;
+        }
+
         payload = {
           project_id: effectivePid,
           stage,
@@ -1854,6 +1941,7 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
           pitfalls,
           design_tokens: designTokens,
           ...(outlines ? { outlines } : {}),
+          ...(excerpts ? { excerpts } : {}),
         };
       } else {
         const effectiveSearchPid =

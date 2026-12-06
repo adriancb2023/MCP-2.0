@@ -47,6 +47,9 @@ export class AutoCapture {
     }
     captureDocCreate(opts) {
         const capturedIds = [];
+        if (opts.template === "questions" || opts.template === "questions-round") {
+            return capturedIds;
+        }
         if (opts.template === "adr") {
             const title = String(opts.variables.title ?? "").trim();
             const decision = String(opts.variables.decision ?? "").trim();
@@ -117,6 +120,9 @@ export class AutoCapture {
                 projectRoot: path.resolve(opts.workspaceRoot),
             });
             capturedIds.push(res.id);
+            if (capturedIds.length > 0) {
+                return capturedIds;
+            }
         }
         const lower = opts.relPath.toLowerCase();
         if (lower.endsWith(".yaml") || lower.endsWith(".yml")) {

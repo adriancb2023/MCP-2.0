@@ -882,6 +882,13 @@ const STAGE_MEMORY_KINDS = {
     ship: ["business_decision", "structural_decision"],
     "ship-agent": ["business_decision", "structural_decision"],
 };
+const UI_DESIGN_STAGES = new Set([
+    "design-pass",
+    "code-generator",
+    "build",
+    "reviewer-pool",
+    "review",
+]);
 const SEVERITY_RANK = {
     critical: 4,
     high: 3,
@@ -930,12 +937,18 @@ export function enforceSearchBudget(payload, maxChars) {
     const hasOutlines = out.outlines !== null &&
         typeof out.outlines === "object" &&
         !Array.isArray(out.outlines);
-    if (arrayKeys.length === 0 && !hasOutlines)
+    const hasExcerpts = out.excerpts !== null &&
+        typeof out.excerpts === "object" &&
+        !Array.isArray(out.excerpts);
+    if (arrayKeys.length === 0 && !hasOutlines && !hasExcerpts)
         return out;
     const clones = {};
     for (const k of arrayKeys) {
         clones[k] = [...out[k]];
     }
+    const excerptsClone = hasExcerpts
+        ? Object.fromEntries(Object.entries(out.excerpts).map(([k, v]) => [k, String(v ?? "")]))
+        : null;
     const outlinesClone = hasOutlines
         ? Object.fromEntries(Object.entries(out.outlines).map(([k, v]) => [
             k,
@@ -947,8 +960,17 @@ export function enforceSearchBudget(payload, maxChars) {
         : null;
     let omitted = 0;
     let outlinesTruncated = false;
+    let excerptsTruncated = false;
     const currentLength = () => {
         const candidatePayload = { ...out, ...clones };
+        if (excerptsClone) {
+            if (Object.keys(excerptsClone).length > 0) {
+                candidatePayload.excerpts = excerptsClone;
+            }
+            else {
+                delete candidatePayload.excerpts;
+            }
+        }
         if (outlinesClone) {
             if (Object.keys(outlinesClone).length > 0) {
                 candidatePayload.outlines = outlinesClone;
@@ -956,6 +978,9 @@ export function enforceSearchBudget(payload, maxChars) {
             else {
                 delete candidatePayload.outlines;
             }
+        }
+        if (excerptsTruncated) {
+            candidatePayload.excerpts_truncated = true;
         }
         if (outlinesTruncated) {
             candidatePayload.outlines_truncated = true;
@@ -965,6 +990,25 @@ export function enforceSearchBudget(payload, maxChars) {
             candidatePayload.omitted_count = omitted;
         }
         return JSON.stringify(candidatePayload).length;
+    };
+    const pruneExcerptsOnce = () => {
+        if (!excerptsClone)
+            return false;
+        const keys = Object.keys(excerptsClone);
+        if (keys.length === 0)
+            return false;
+        const lastKey = keys[keys.length - 1];
+        const val = excerptsClone[lastKey] ?? "";
+        if (val.length > 500) {
+            excerptsClone[lastKey] = `${val.slice(0, Math.floor(val.length / 2))}...`;
+            omitted += 1;
+            excerptsTruncated = true;
+            return true;
+        }
+        delete excerptsClone[lastKey];
+        omitted += 1;
+        excerptsTruncated = true;
+        return true;
     };
     const pruneOutlinesOnce = () => {
         if (!outlinesClone)
@@ -1001,11 +1045,14 @@ export function enforceSearchBudget(payload, maxChars) {
         return true;
     };
     while (currentLength() > maxChars) {
-        // Trim design_tokens first, then prune outlines before touching pitfalls/global_rules.
+        // Trim design_tokens and excerpts first, then prune outlines before touching pitfalls/global_rules.
         const preOutlineKey = ["design_tokens"].find((k) => (clones[k]?.length ?? 0) > 1);
         if (preOutlineKey) {
             clones[preOutlineKey].pop();
             omitted += 1;
+            continue;
+        }
+        if (excerptsClone && Object.keys(excerptsClone).length > 0 && pruneExcerptsOnce()) {
             continue;
         }
         if (outlinesClone && Object.keys(outlinesClone).length > 0 && pruneOutlinesOnce()) {
@@ -1024,6 +1071,14 @@ export function enforceSearchBudget(payload, maxChars) {
     for (const k of arrayKeys) {
         out[k] = clones[k];
     }
+    if (excerptsClone) {
+        if (Object.keys(excerptsClone).length > 0) {
+            out.excerpts = excerptsClone;
+        }
+        else {
+            delete out.excerpts;
+        }
+    }
     if (outlinesClone) {
         if (Object.keys(outlinesClone).length > 0) {
             out.outlines = outlinesClone;
@@ -1034,6 +1089,9 @@ export function enforceSearchBudget(payload, maxChars) {
     }
     if (Array.isArray(out.hits) && "total" in out) {
         out.total = out.hits.length;
+    }
+    if (excerptsTruncated) {
+        out.excerpts_truncated = true;
     }
     if (outlinesTruncated) {
         out.outlines_truncated = true;
@@ -1206,6 +1264,7 @@ export function createMcpServer(ctx) {
             path: optionalString(),
             section: optionalString(),
             outline_paths: optionalStringArray(),
+            excerpt_paths: optionalStringArray(),
             kinds: optionalStringArray(),
             language: optionalString(),
             framework: optionalString(),
@@ -1435,7 +1494,7 @@ export function createMcpServer(ctx) {
                 includeLinks: args.include_links,
                 limit: ruleLimit,
             });
-            const isSpecStage = stage === "requirements-analyst" || stage === "spec";
+            const isSpecStage = stage === "requirements-analyst" || stage === "spec" || stage === "builder-check";
             let globalRules = matchedRules;
             if (isSpecStage || (args.query.trim() && matchedRules.length === 0)) {
                 const allActiveRules = ctx.rules.list({
@@ -1560,7 +1619,7 @@ export function createMcpServer(ctx) {
                     }
                 }
             }
-            const includeDesign = Boolean(args.ui) || stage === "design-pass";
+            const includeDesign = stage === "design-pass" || (Boolean(args.ui) && UI_DESIGN_STAGES.has(stage));
             let designTokens = [];
             if (includeDesign) {
                 const dsRes = ctx.searchEngine.search({
@@ -1606,6 +1665,34 @@ export function createMcpServer(ctx) {
                 if (Object.keys(outlines).length === 0)
                     outlines = undefined;
             }
+            let excerpts;
+            if (wsRes.workspaceRoot && Array.isArray(args.excerpt_paths) && args.excerpt_paths.length > 0) {
+                const docsDir = String(boot?.prefs.docs_dir ?? "docs");
+                excerpts = {};
+                for (const rawP of args.excerpt_paths.slice(0, 2)) {
+                    const cleanP = String(rawP ?? "").trim();
+                    if (!cleanP)
+                        continue;
+                    try {
+                        const relP = resolveDocPath(cleanP, docsDir);
+                        const absP = resolveSafePath(wsRes.workspaceRoot, relP);
+                        if (!fs.existsSync(absP))
+                            continue;
+                        const rawDoc = fs.readFileSync(absP, "utf8");
+                        const { bodyLines } = parseFrontmatterAndBody(rawDoc);
+                        const bodyText = bodyLines.join("\n").trim();
+                        if (!bodyText)
+                            continue;
+                        excerpts[relP] =
+                            bodyText.length <= 1400 ? bodyText : `${bodyText.slice(0, 1397)}...`;
+                    }
+                    catch {
+                        // Skip invalid or out-of-sandbox excerpt_paths safely without failing stage_bundle
+                    }
+                }
+                if (Object.keys(excerpts).length === 0)
+                    excerpts = undefined;
+            }
             payload = {
                 project_id: effectivePid,
                 stage,
@@ -1615,6 +1702,7 @@ export function createMcpServer(ctx) {
                 pitfalls,
                 design_tokens: designTokens,
                 ...(outlines ? { outlines } : {}),
+                ...(excerpts ? { excerpts } : {}),
             };
         }
         else {
