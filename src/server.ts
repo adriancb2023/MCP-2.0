@@ -1900,7 +1900,7 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
           stage === "design-pass" || (Boolean(args.ui) && UI_DESIGN_STAGES.has(stage));
         let designTokens: unknown[] = [];
         if (includeDesign) {
-          const dsRes = ctx.searchEngine.search({
+          let dsRes = ctx.searchEngine.search({
             target: "design_system",
             query: unitOrQuery,
             projectId: effectivePid,
@@ -1911,6 +1911,19 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
             includeLinks: false,
             limit: args.limit,
           });
+          if (unitOrQuery.trim() && (!Array.isArray(dsRes.hits) || dsRes.hits.length === 0)) {
+            dsRes = ctx.searchEngine.search({
+              target: "design_system",
+              query: "",
+              projectId: effectivePid,
+              scope: "all",
+              status: "active",
+              mode: "fts",
+              detailLevel: args.detail_level,
+              includeLinks: false,
+              limit: args.limit,
+            });
+          }
           designTokens = Array.isArray(dsRes.hits) ? dsRes.hits : [];
         }
 

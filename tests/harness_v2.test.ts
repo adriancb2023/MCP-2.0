@@ -1895,6 +1895,22 @@ test("factory-build: compact qa-report auto-capture, implementer/task-reviewer/f
       assert.ok(bundle.design_tokens.some((d) => d.title === "Build Primary"));
     }
 
+    // 1b. implementer with unit="auth" (non-matching token name) still gets design_tokens via query="" fallback
+    const implFallbackRes = await client.callTool({
+      name: "search",
+      arguments: {
+        target: "stage_bundle",
+        stage: "implementer",
+        unit: "auth",
+        ui: true,
+        workspace_root: ws,
+      },
+    });
+    const implFallbackBundle = JSON.parse(
+      String((implFallbackRes.content[0] as { text?: string }).text)
+    ) as { design_tokens: Array<{ title: string }> };
+    assert.ok(implFallbackBundle.design_tokens.some((d) => d.title === "Build Primary"));
+
     // 2. fix-escalation & build-test-agent: required rules, qa-report context, and build-test-agent keeps design_tokens=[]
     const btRes = await client.callTool({
       name: "search",
