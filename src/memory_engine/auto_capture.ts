@@ -51,6 +51,16 @@ function isEphemeralQuestionsDoc(relPath: string): boolean {
   return /(?:^|\/)questions\/[^/]+\.md$/i.test(normalized);
 }
 
+function formatCaptureField(label: string, val: unknown): string | null {
+  if (val === null || val === undefined) return null;
+  if (Array.isArray(val)) {
+    const items = val.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).filter(Boolean);
+    return items.length > 0 ? `${label}: ${items.slice(0, 6).join("; ")}` : null;
+  }
+  const s = typeof val === "string" ? val.trim() : JSON.stringify(val);
+  return s ? `${label}: ${s}` : null;
+}
+
 export class AutoCapture {
   constructor(
     private readonly memory: MemoryStore,
@@ -111,25 +121,15 @@ export class AutoCapture {
       ].filter(Boolean);
       const summary = summaryParts.join(" | ") || `Spec: ${title}`;
 
-      const formatField = (label: string, val: unknown): string | null => {
-        if (val === null || val === undefined) return null;
-        if (Array.isArray(val)) {
-          const items = val.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).filter(Boolean);
-          return items.length > 0 ? `${label}: ${items.slice(0, 6).join("; ")}` : null;
-        }
-        const s = typeof val === "string" ? val.trim() : JSON.stringify(val);
-        return s ? `${label}: ${s}` : null;
-      };
-
       const detailLines = [
-        formatField("approaches", v.approaches),
-        formatField("anti_goals", v.anti_goals),
-        formatField("agent_defaults", v.agent_defaults),
-        formatField("functional_reqs", v.functional_reqs),
-        formatField("nfrs", v.nfrs),
-        formatField("premortem", v.premortem),
-        formatField("scalability", v.scalability),
-        formatField("rule_conflicts", v.rule_conflicts),
+        formatCaptureField("approaches", v.approaches),
+        formatCaptureField("anti_goals", v.anti_goals),
+        formatCaptureField("agent_defaults", v.agent_defaults),
+        formatCaptureField("functional_reqs", v.functional_reqs),
+        formatCaptureField("nfrs", v.nfrs),
+        formatCaptureField("premortem", v.premortem),
+        formatCaptureField("scalability", v.scalability),
+        formatCaptureField("rule_conflicts", v.rule_conflicts),
       ].filter((x): x is string => Boolean(x));
 
       const rawTags = Array.isArray(v.tags) ? v.tags.map((t) => String(t)) : [];
@@ -144,6 +144,67 @@ export class AutoCapture {
         summary: summary.slice(0, 400),
         details: detailLines.length > 0 ? detailLines.join("\n").slice(0, 2000) : null,
         tags: specTags,
+        sourceFiles: [opts.relPath],
+        projectRoot: path.resolve(opts.workspaceRoot),
+      });
+      capturedIds.push(res.id);
+      if (capturedIds.length > 0) {
+        return capturedIds;
+      }
+    }
+
+    if (opts.template === "product") {
+      const v = opts.variables;
+      const title =
+        String(v.title ?? "").trim() || path.basename(opts.relPath, path.extname(opts.relPath));
+      const problem = String(v.problem ?? "").trim();
+      const goal = String(v.goal ?? "").trim();
+      const lastRun = String(v.last_run ?? "").trim();
+
+      const summaryParts = [
+        goal ? `goal=${goal}` : "",
+        problem ? `problem=${problem}` : "",
+      ].filter(Boolean);
+      const summary = summaryParts.join(" | ") || `Product: ${title}`;
+
+      const storySummary = Array.isArray(v.stories)
+        ? v.stories
+            .slice(0, 10)
+            .map((raw) => {
+              if (typeof raw === "string") return raw.trim();
+              if (!raw || typeof raw !== "object") return "";
+              const s = raw as Record<string, unknown>;
+              const id = String(s.id ?? "").trim();
+              const sTitle = String(s.title ?? "").trim();
+              const prio = String(s.priority ?? "").trim();
+              const slice = String(s.slice ?? "").trim();
+              const meta = [prio, slice].filter(Boolean).join("/");
+              return [id, sTitle, meta ? `(${meta})` : ""].filter(Boolean).join(" ");
+            })
+            .filter(Boolean)
+            .join("; ")
+        : formatCaptureField("stories", v.stories)?.replace(/^stories:\s*/, "") ?? "";
+
+      const detailLines = [
+        formatCaptureField("problem", v.problem),
+        formatCaptureField("goal", v.goal),
+        formatCaptureField("metrics", v.metrics),
+        formatCaptureField("out_of_scope", v.out_of_scope),
+        storySummary ? `stories: ${storySummary}` : null,
+        formatCaptureField("agile_plan", v.agile_plan),
+        formatCaptureField("premortem", v.premortem),
+      ].filter((x): x is string => Boolean(x));
+
+      const rawTags = Array.isArray(v.tags) ? v.tags.map((t) => String(t)) : [];
+      const productTags = Array.from(new Set(["product", lastRun, ...rawTags].filter(Boolean)));
+
+      const res = this.memory.upsert({
+        projectId: opts.projectId,
+        kind: "business_decision",
+        title,
+        summary: summary.slice(0, 400),
+        details: detailLines.length > 0 ? detailLines.join("\n").slice(0, 2000) : null,
+        tags: productTags,
         sourceFiles: [opts.relPath],
         projectRoot: path.resolve(opts.workspaceRoot),
       });

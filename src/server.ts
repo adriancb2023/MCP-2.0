@@ -1037,6 +1037,8 @@ function runReindexOp(
 const STAGE_MEMORY_KINDS: Record<string, string[]> = {
   spec: ["business_decision", "structural_decision", "convention", "context"],
   "product-pass": ["business_decision", "structural_decision", "convention"],
+  "product-pass-agent": ["business_decision", "structural_decision", "convention"],
+  "story-writer": ["business_decision", "structural_decision", "convention"],
   "design-pass": ["business_decision", "structural_decision", "convention"],
   "arch-pass": ["business_decision", "structural_decision", "convention"],
   "workspace-scout": ["business_decision", "structural_decision", "convention", "context"],
@@ -1053,6 +1055,15 @@ const STAGE_MEMORY_KINDS: Record<string, string[]> = {
   ship: ["business_decision", "structural_decision"],
   "ship-agent": ["business_decision", "structural_decision"],
 };
+
+const REQUIRE_MANDATORY_RULES_STAGES = new Set([
+  "requirements-analyst",
+  "spec",
+  "builder-check",
+  "product-pass",
+  "product-pass-agent",
+  "story-writer",
+]);
 
 const UI_DESIGN_STAGES = new Set([
   "design-pass",
@@ -1460,6 +1471,8 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
           .enum([
             "spec",
             "product-pass",
+            "product-pass-agent",
+            "story-writer",
             "design-pass",
             "arch-pass",
             "workspace-scout",
@@ -1733,8 +1746,7 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
           includeLinks: args.include_links,
           limit: ruleLimit,
         });
-        const isSpecStage =
-          stage === "requirements-analyst" || stage === "spec" || stage === "builder-check";
+        const isSpecStage = REQUIRE_MANDATORY_RULES_STAGES.has(stage);
         let globalRules = matchedRules;
         if (isSpecStage || (args.query.trim() && matchedRules.length === 0)) {
           const allActiveRules = ctx.rules.list({

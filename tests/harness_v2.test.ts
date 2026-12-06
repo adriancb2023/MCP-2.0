@@ -1373,3 +1373,128 @@ test("token-saver round: UI_DESIGN_STAGES gating, builder-check required rules, 
     await client.close();
   }
 });
+
+test("factory-product-pass: typed business_decision auto-capture on product template, product-pass-agent/story-writer aliases & required rules", async () => {
+  const ws = makeTempDir("mcp2-prod-ws-");
+  const dataDir = makeTempDir("mcp2-prod-data-");
+  const dbPath = path.join(dataDir, "memory.db");
+  fs.mkdirSync(path.join(ws, ".factory", "config"), { recursive: true });
+  fs.mkdirSync(path.join(ws, "core", "templates"), { recursive: true });
+  fs.writeFileSync(path.join(ws, ".factory", "config", "mcp.yaml"), "profiles: {}\n", "utf8");
+  fs.writeFileSync(
+    path.join(ws, "core", "templates", "product.md.eta"),
+    "# <%= it.title %>\n\nGoal: <%= it.goal %>\n",
+    "utf8"
+  );
+
+  const settings = loadSettings({ dbPath });
+  const cliJs = path.join(settings.packageRoot, "dist", "cli.js");
+  const client = new Client({ name: "hv2-prod-e2e", version: "0.3.1" });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [cliJs, "--transport", "stdio", "--db", dbPath, "--workspace", ws],
+  });
+  await client.connect(transport);
+  try {
+    // 1. Seed required rule + design system + doc.create(template="product")
+    const execRes = await client.callTool({
+      name: "execute",
+      arguments: {
+        workspace_root: ws,
+        ops: [
+          {
+            op: "rule.upsert",
+            rule_key: "r-prod-req",
+            title: "Product Acceptance Criteria",
+            instruction: "Every story must define testable acceptance criteria.",
+            enforcement: "required",
+            applies_to_harnesses: ["aidlc"],
+          },
+          { op: "design_system.configure", name: "Acme", slug: "acme" },
+          {
+            op: "design_system.upsert",
+            system_slug: "acme",
+            category: "color",
+            title: "Brand Accent",
+            tokens: { "color.accent": "#10B981" },
+          },
+          {
+            op: "doc.create",
+            template: "product",
+            path: "@docs/product.md",
+            vars: {
+              title: "Billing Product Brief",
+              problem: "Manual invoicing delays monthly close",
+              goal: "Automate recurring SaaS billing",
+              metrics: ["Time to invoice < 5s", "Churn < 2%"],
+              out_of_scope: ["Crypto payments"],
+              stories: [
+                { id: "US-1", title: "Generate invoice PDF", priority: "P0", slice: "core" },
+                { id: "US-2", title: "Webhook retries", priority: "P1", slice: "reliability" },
+              ],
+              agile_plan: "2-week sprint with vertical slice US-1 first",
+              premortem: ["Stripe webhook out-of-order delivery"],
+              last_run: "r-prod-1",
+            },
+          },
+        ],
+      },
+    });
+    assert.notEqual(execRes.isError, true);
+    const execPayload = JSON.parse(String((execRes.content[0] as { text?: string }).text)) as {
+      results: Array<{ op: string; captured_memory_ids?: string[] }>;
+    };
+    const docCreateRes = execPayload.results.find((r) => r.op === "doc.create");
+    assert.equal(docCreateRes?.captured_memory_ids?.length, 1);
+
+    // 2. product-pass-agent & story-writer get required rules, business_decision, and empty design_tokens
+    for (const stage of ["product-pass-agent", "story-writer"] as const) {
+      const res = await client.callTool({
+        name: "search",
+        arguments: {
+          target: "stage_bundle",
+          stage,
+          ui: true,
+          query: "completely unrelated keywords",
+          workspace_root: ws,
+        },
+      });
+      const bundle = JSON.parse(String((res.content[0] as { text?: string }).text)) as {
+        stage: string;
+        global_rules: Array<{ rule_key: string }>;
+        active_decisions: Array<{ kind: string; title: string; summary: string; tags?: string[] }>;
+        design_tokens: unknown[];
+      };
+      assert.equal(bundle.stage, stage);
+      assert.ok(bundle.global_rules.some((r) => r.rule_key === "r-prod-req"));
+      assert.equal(bundle.design_tokens.length, 0);
+      const prodMem = bundle.active_decisions.find((d) => d.title === "Billing Product Brief");
+      assert.ok(prodMem);
+      assert.equal(prodMem?.kind, "business_decision");
+      assert.ok(prodMem?.tags?.includes("product"));
+      assert.ok(prodMem?.tags?.includes("r-prod-1"));
+    }
+
+    // 3. Verify full details contain stories, metrics, out_of_scope, agile_plan, premortem
+    const fullRes = await client.callTool({
+      name: "search",
+      arguments: {
+        target: "memory",
+        query: "Billing Product Brief",
+        detail_level: "full",
+        workspace_root: ws,
+      },
+    });
+    const fullPayload = JSON.parse(String((fullRes.content[0] as { text?: string }).text)) as {
+      hits: Array<{ title: string; details?: string }>;
+    };
+    const hit = fullPayload.hits.find((h) => h.title === "Billing Product Brief");
+    assert.ok(hit?.details?.includes("US-1 Generate invoice PDF (P0/core)"));
+    assert.ok(hit?.details?.includes("metrics:"));
+    assert.ok(hit?.details?.includes("out_of_scope:"));
+    assert.ok(hit?.details?.includes("agile_plan:"));
+    assert.ok(hit?.details?.includes("premortem:"));
+  } finally {
+    await client.close();
+  }
+});
