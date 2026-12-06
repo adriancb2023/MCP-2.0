@@ -418,6 +418,66 @@ export class AutoCapture {
       }
     }
 
+    if (opts.template === "qa-report") {
+      const v = opts.variables;
+      const runId = String(v.run_id ?? "").trim();
+      const unit = String(v.unit ?? path.basename(opts.relPath, ".md")).trim();
+      const qaStatus = String(v.qa_status ?? v.status ?? "").trim();
+      const staticStatus = String(v.static_status ?? "").trim();
+      const trivyStatus = String(v.trivy_status ?? "").trim();
+      const title = String(v.title ?? "").trim() || `QA Report: ${unit}`;
+
+      const checksSummary = Array.isArray(v.checks)
+        ? v.checks
+            .slice(0, 16)
+            .map((raw) => {
+              if (typeof raw === "string") return raw.trim();
+              if (!raw || typeof raw !== "object") return "";
+              const c = raw as Record<string, unknown>;
+              const name = String(c.name ?? c.check ?? c.id ?? "").trim();
+              const result = String(c.result ?? c.status ?? "").trim();
+              return [name, result].filter(Boolean).join(":");
+            })
+            .filter(Boolean)
+            .join(", ")
+        : formatCaptureField("checks", v.checks)?.replace(/^checks:\s*/, "") ?? "";
+
+      const summaryParts = [
+        `unit=${unit}`,
+        runId ? `run=${runId}` : "",
+        qaStatus ? `qa=${qaStatus}` : "",
+        staticStatus ? `static=${staticStatus}` : "",
+        trivyStatus ? `trivy=${trivyStatus}` : "",
+      ].filter(Boolean);
+      const summary = summaryParts.join(" | ");
+
+      const detailLines = [
+        summaryParts.join(" | "),
+        checksSummary ? `checks: ${checksSummary}` : null,
+        formatCaptureField("repro_commands", v.repro_commands),
+      ].filter((x): x is string => Boolean(x));
+
+      const rawTags = Array.isArray(v.tags) ? v.tags.map((t) => String(t)) : [];
+      const qaTags = Array.from(
+        new Set(["qa", "qa_report", runId, unit, ...rawTags].filter(Boolean))
+      );
+
+      const res = this.memory.upsert({
+        projectId: opts.projectId,
+        kind: "context",
+        title,
+        summary: summary.slice(0, 400),
+        details: detailLines.length > 0 ? detailLines.join("\n").slice(0, 1500) : null,
+        tags: qaTags,
+        sourceFiles: [opts.relPath],
+        projectRoot: path.resolve(opts.workspaceRoot),
+      });
+      capturedIds.push(res.id);
+      if (capturedIds.length > 0) {
+        return capturedIds;
+      }
+    }
+
     const lower = opts.relPath.toLowerCase();
     if (lower.endsWith(".yaml") || lower.endsWith(".yml")) {
       capturedIds.push(

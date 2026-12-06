@@ -1795,3 +1795,163 @@ test("factory-plan: compact context auto-capture on plan-index & unit-plan, work
     await client.close();
   }
 });
+
+test("factory-build: compact qa-report auto-capture, implementer/task-reviewer/fix-escalation aliases, required rules & UI gating", async () => {
+  const ws = makeTempDir("mcp2-build-ws-");
+  const dataDir = makeTempDir("mcp2-build-data-");
+  const dbPath = path.join(dataDir, "memory.db");
+  fs.mkdirSync(path.join(ws, ".factory", "config"), { recursive: true });
+  fs.mkdirSync(path.join(ws, "core", "templates"), { recursive: true });
+  fs.writeFileSync(path.join(ws, ".factory", "config", "mcp.yaml"), "profiles: {}\n", "utf8");
+  fs.writeFileSync(
+    path.join(ws, "core", "templates", "qa-report.md.eta"),
+    "# QA <%= it.unit %>\nStatus: <%= it.qa_status %>\n",
+    "utf8"
+  );
+
+  const settings = loadSettings({ dbPath });
+  const cliJs = path.join(settings.packageRoot, "dist", "cli.js");
+  const client = new Client({ name: "hv2-build-e2e", version: "0.3.1" });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [cliJs, "--transport", "stdio", "--db", dbPath, "--workspace", ws],
+  });
+  await client.connect(transport);
+  try {
+    const execRes = await client.callTool({
+      name: "execute",
+      arguments: {
+        workspace_root: ws,
+        ops: [
+          {
+            op: "rule.upsert",
+            rule_key: "r-build-req",
+            title: "No Unhandled Rejections",
+            instruction: "Wrap async handlers and validate inputs at boundaries.",
+            enforcement: "required",
+            applies_to_harnesses: ["aidlc"],
+          },
+          {
+            op: "memory.upsert",
+            kind: "convention",
+            title: "ESM .js imports",
+            summary: "Always use .js extensions in relative TypeScript imports.",
+          },
+          { op: "design_system.configure", name: "Acme", slug: "acme" },
+          {
+            op: "design_system.upsert",
+            system_slug: "acme",
+            category: "color",
+            title: "Build Primary",
+            tokens: { "color.primary": "#2563EB" },
+          },
+          {
+            op: "doc.create",
+            template: "qa-report",
+            path: "@docs/runs/r-bld-1/qa/auth.md",
+            vars: {
+              run_id: "r-bld-1",
+              unit: "auth",
+              qa_status: "fail",
+              static_status: "pass",
+              trivy_status: "pass",
+              checks: [
+                { name: "typecheck", result: "pass" },
+                { name: "unit-tests", result: "fail" },
+              ],
+              repro_commands: ["npm test -- --test-name-pattern=auth"],
+            },
+          },
+        ],
+      },
+    });
+    assert.notEqual(execRes.isError, true);
+    const execPayload = JSON.parse(String((execRes.content[0] as { text?: string }).text)) as {
+      results: Array<{ op: string; captured_memory_ids?: string[] }>;
+    };
+    const qaCreate = execPayload.results.find((r) => r.op === "doc.create");
+    assert.equal(qaCreate?.captured_memory_ids?.length, 1);
+
+    // 1. implementer, task-reviewer, code-generator: required rules + convention + design_tokens when ui=true
+    for (const stage of ["implementer", "task-reviewer", "code-generator"] as const) {
+      const res = await client.callTool({
+        name: "search",
+        arguments: {
+          target: "stage_bundle",
+          stage,
+          ui: true,
+          query: "Primary",
+          workspace_root: ws,
+        },
+      });
+      const bundle = JSON.parse(String((res.content[0] as { text?: string }).text)) as {
+        stage: string;
+        global_rules: Array<{ rule_key: string }>;
+        active_decisions: Array<{ kind: string; title: string }>;
+        design_tokens: Array<{ title: string }>;
+      };
+      assert.equal(bundle.stage, stage);
+      assert.ok(bundle.global_rules.some((r) => r.rule_key === "r-build-req"));
+      assert.ok(bundle.design_tokens.some((d) => d.title === "Build Primary"));
+    }
+
+    // 2. fix-escalation & build-test-agent: required rules, qa-report context, and build-test-agent keeps design_tokens=[]
+    const btRes = await client.callTool({
+      name: "search",
+      arguments: {
+        target: "stage_bundle",
+        stage: "build-test-agent",
+        ui: true,
+        query: "completely unrelated keywords",
+        workspace_root: ws,
+      },
+    });
+    const btBundle = JSON.parse(String((btRes.content[0] as { text?: string }).text)) as {
+      global_rules: Array<{ rule_key: string }>;
+      active_decisions: Array<{ kind: string; tags?: string[] }>;
+      design_tokens: unknown[];
+    };
+    assert.ok(btBundle.global_rules.some((r) => r.rule_key === "r-build-req"));
+    assert.equal(btBundle.design_tokens.length, 0);
+    assert.ok(btBundle.active_decisions.some((d) => d.tags?.includes("qa_report")));
+
+    const escRes = await client.callTool({
+      name: "search",
+      arguments: {
+        target: "stage_bundle",
+        stage: "fix-escalation",
+        query: "completely unrelated keywords",
+        workspace_root: ws,
+      },
+    });
+    const escBundle = JSON.parse(String((escRes.content[0] as { text?: string }).text)) as {
+      stage: string;
+      global_rules: Array<{ rule_key: string }>;
+      active_decisions: Array<{ kind: string; title: string }>;
+    };
+    assert.equal(escBundle.stage, "fix-escalation");
+    assert.ok(escBundle.global_rules.some((r) => r.rule_key === "r-build-req"));
+    assert.ok(escBundle.active_decisions.some((d) => d.kind === "convention"));
+
+    // 3. Verify full QA Report details
+    const qaFull = JSON.parse(
+      String(
+        (
+          (
+            await client.callTool({
+              name: "search",
+              arguments: { target: "memory", query: "QA Report auth", detail_level: "full", workspace_root: ws },
+            })
+          ).content[0] as { text?: string }
+        ).text
+      )
+    ) as { hits: Array<{ title: string; details?: string }> };
+    const qaHit = qaFull.hits.find((h) => h.title === "QA Report: auth");
+    assert.ok(qaHit?.details?.includes("typecheck:pass"));
+    assert.ok(qaHit?.details?.includes("unit-tests:fail"));
+    assert.ok(qaHit?.details?.includes("repro_commands:"));
+    assert.ok((qaHit?.details?.length ?? 0) <= 1500);
+  } finally {
+    await client.close();
+  }
+});
