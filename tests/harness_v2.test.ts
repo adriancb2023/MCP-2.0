@@ -938,7 +938,13 @@ test("cross-audit alignment: canonical state-machine stage aliases, outline budg
   const dataDir = makeTempDir("mcp2-cross-data-");
   const dbPath = path.join(dataDir, "memory.db");
   fs.mkdirSync(path.join(ws, ".factory", "config"), { recursive: true });
+  fs.mkdirSync(path.join(ws, "core", "templates"), { recursive: true });
   fs.writeFileSync(path.join(ws, ".factory", "config", "mcp.yaml"), "profiles: {}\n", "utf8");
+  fs.writeFileSync(
+    path.join(ws, "core", "templates", "spec.md.eta"),
+    "# <%= it.title %>\n\nIntent: <%= it.intent %>\n",
+    "utf8"
+  );
 
   const settings = loadSettings({ dbPath });
   const cliJs = path.join(settings.packageRoot, "dist", "cli.js");
@@ -985,6 +991,147 @@ test("cross-audit alignment: canonical state-machine stage aliases, outline budg
     assert.equal(revBundle.stage, "reviewer-pool");
     assert.ok(revBundle.active_decisions.some((d) => d.kind === "convention"));
     assert.equal(revBundle.active_decisions.some((d) => d.kind === "business_decision"), false);
+  } finally {
+    await client.close();
+  }
+});
+
+test("factory-spec improvements: required rules + pitfalls fallback in stage_bundle, and typed business_decision auto-capture on doc.create(template='spec')", async () => {
+  const ws = makeTempDir("mcp2-spec-ws-");
+  const dataDir = makeTempDir("mcp2-spec-data-");
+  const dbPath = path.join(dataDir, "memory.db");
+  fs.mkdirSync(path.join(ws, ".factory", "config"), { recursive: true });
+  fs.mkdirSync(path.join(ws, "core", "templates"), { recursive: true });
+  fs.writeFileSync(path.join(ws, ".factory", "config", "mcp.yaml"), "profiles: {}\n", "utf8");
+  fs.writeFileSync(
+    path.join(ws, "core", "templates", "spec.md.eta"),
+    "# <%= it.title %>\n\nIntent: <%= it.intent %>\n",
+    "utf8"
+  );
+
+  const settings = loadSettings({ dbPath });
+  const cliJs = path.join(settings.packageRoot, "dist", "cli.js");
+  const client = new Client({ name: "hv2-spec-e2e", version: "0.3.1" });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [cliJs, "--transport", "stdio", "--db", dbPath, "--workspace", ws],
+  });
+  await client.connect(transport);
+  try {
+    // 1. Seed a required global rule + guideline rule + critical pitfall with unrelated keywords
+    await client.callTool({
+      name: "execute",
+      arguments: {
+        workspace_root: ws,
+        response_mode: "ack",
+        ops: [
+          {
+            op: "rule.upsert",
+            rule_key: "r-req-security",
+            title: "Mandatory Audit Logging",
+            instruction: "All mutations must emit an audit event.",
+            enforcement: "required",
+            applies_to_harnesses: ["aidlc"],
+          },
+          {
+            op: "rule.upsert",
+            rule_key: "r-guide-style",
+            title: "Prefer named exports",
+            instruction: "Use named exports in TypeScript modules.",
+            enforcement: "guideline",
+            applies_to_harnesses: ["aidlc"],
+          },
+          {
+            op: "knowledge.record",
+            kind: "error_fix",
+            title: "Unindexed tenant query timeout",
+            solution: "Add composite index on (tenant_id, created_at).",
+            severity: "critical",
+            language: "ts",
+          },
+        ],
+      },
+    });
+
+    // 2. Query stage_bundle(stage="requirements-analyst") with unrelated prompt words
+    const specBundleRes = await client.callTool({
+      name: "search",
+      arguments: {
+        target: "stage_bundle",
+        stage: "requirements-analyst",
+        workspace_root: ws,
+        language: "ts",
+        query: "build a brand new invoice dashboard",
+      },
+    });
+    const specBundle = JSON.parse(
+      String((specBundleRes.content[0] as { text?: string }).text)
+    ) as {
+      global_rules: Array<{ rule_key: string; enforcement?: string }>;
+      pitfalls: Array<{ title: string; severity?: string }>;
+    };
+    assert.ok(specBundle.global_rules.some((r) => r.rule_key === "r-req-security"));
+    assert.ok(specBundle.pitfalls.some((p) => p.title === "Unindexed tenant query timeout"));
+
+    // 3. doc.create(template="spec") auto-captures typed business_decision + markdown map
+    const createSpecRes = await client.callTool({
+      name: "execute",
+      arguments: {
+        workspace_root: ws,
+        ops: [
+          {
+            op: "doc.create",
+            template: "spec",
+            path: "@docs/spec.md",
+            vars: {
+              title: "Invoice Portal Spec",
+              intent: "Multi-tenant invoicing portal with automated PDF receipts",
+              project_type: "greenfield",
+              tier: "standard",
+              last_run: "r-spec-1",
+              functional_reqs: ["FR-1 Create invoice", "FR-2 Export PDF"],
+              nfrs: ["NFR-1 p95 < 200ms"],
+              premortem: ["PDF worker queue backlog"],
+              scalability: "Stateless API + S3 storage",
+              rule_conflicts: ["None"],
+            },
+          },
+        ],
+      },
+    });
+    assert.notEqual(createSpecRes.isError, true);
+    const createSpecPayload = JSON.parse(
+      String((createSpecRes.content[0] as { text?: string }).text)
+    ) as { results: Array<{ captured_memory_ids?: string[] }> };
+    assert.ok((createSpecPayload.results[0]?.captured_memory_ids?.length ?? 0) >= 2);
+
+    // 4. Subsequent product-pass inherits the spec business_decision automatically
+    const productBundleRes = await client.callTool({
+      name: "search",
+      arguments: {
+        target: "stage_bundle",
+        stage: "product-pass",
+        workspace_root: ws,
+      },
+    });
+    const productBundle = JSON.parse(
+      String((productBundleRes.content[0] as { text?: string }).text)
+    ) as {
+      active_decisions: Array<{
+        kind: string;
+        title: string;
+        summary: string;
+        tags?: string[];
+      }>;
+    };
+    const specMem = productBundle.active_decisions.find((d) => d.title === "Invoice Portal Spec");
+    assert.ok(specMem, "Expected typed business_decision from spec template");
+    assert.equal(specMem?.kind, "business_decision");
+    assert.ok(specMem?.summary.includes("Multi-tenant invoicing portal"));
+    assert.ok(specMem?.tags?.includes("spec"));
+    assert.ok(specMem?.tags?.includes("greenfield"));
+    assert.ok(specMem?.tags?.includes("standard"));
+    assert.ok(specMem?.tags?.includes("r-spec-1"));
   } finally {
     await client.close();
   }

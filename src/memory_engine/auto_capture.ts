@@ -87,17 +87,73 @@ export class AutoCapture {
       return capturedIds;
     }
 
+    if (opts.template === "spec") {
+      const v = opts.variables;
+      const title =
+        String(v.title ?? "").trim() || path.basename(opts.relPath, path.extname(opts.relPath));
+      const intent = String(v.intent ?? "").trim();
+      const projectType = String(v.project_type ?? "").trim();
+      const tier = String(v.tier ?? "").trim();
+      const lastRun = String(v.last_run ?? "").trim();
+
+      const summaryParts = [
+        intent,
+        projectType ? `type=${projectType}` : "",
+        tier ? `tier=${tier}` : "",
+      ].filter(Boolean);
+      const summary = summaryParts.join(" | ") || `Spec: ${title}`;
+
+      const formatField = (label: string, val: unknown): string | null => {
+        if (val === null || val === undefined) return null;
+        if (Array.isArray(val)) {
+          const items = val.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).filter(Boolean);
+          return items.length > 0 ? `${label}: ${items.slice(0, 6).join("; ")}` : null;
+        }
+        const s = typeof val === "string" ? val.trim() : JSON.stringify(val);
+        return s ? `${label}: ${s}` : null;
+      };
+
+      const detailLines = [
+        formatField("functional_reqs", v.functional_reqs),
+        formatField("nfrs", v.nfrs),
+        formatField("premortem", v.premortem),
+        formatField("scalability", v.scalability),
+        formatField("rule_conflicts", v.rule_conflicts),
+      ].filter((x): x is string => Boolean(x));
+
+      const rawTags = Array.isArray(v.tags) ? v.tags.map((t) => String(t)) : [];
+      const specTags = Array.from(
+        new Set(["spec", projectType, tier, lastRun, ...rawTags].filter(Boolean))
+      );
+
+      const res = this.memory.upsert({
+        projectId: opts.projectId,
+        kind: "business_decision",
+        title,
+        summary: summary.slice(0, 400),
+        details: detailLines.length > 0 ? detailLines.join("\n").slice(0, 1500) : null,
+        tags: specTags,
+        sourceFiles: [opts.relPath],
+        projectRoot: path.resolve(opts.workspaceRoot),
+      });
+      capturedIds.push(res.id);
+    }
+
     const lower = opts.relPath.toLowerCase();
     if (lower.endsWith(".yaml") || lower.endsWith(".yml")) {
-      return this.captureFileUpdate({
-        workspaceRoot: opts.workspaceRoot,
-        projectId: opts.projectId,
-        relPath: opts.relPath,
-      });
+      capturedIds.push(
+        ...this.captureFileUpdate({
+          workspaceRoot: opts.workspaceRoot,
+          projectId: opts.projectId,
+          relPath: opts.relPath,
+        })
+      );
+      return capturedIds;
     }
 
     if (lower.endsWith(".md") || lower.endsWith(".mdc")) {
-      return this.captureMarkdownMap(opts.workspaceRoot, opts.projectId, opts.relPath);
+      capturedIds.push(...this.captureMarkdownMap(opts.workspaceRoot, opts.projectId, opts.relPath));
+      return capturedIds;
     }
 
     return capturedIds;

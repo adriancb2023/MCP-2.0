@@ -1421,15 +1421,58 @@ export function createMcpServer(ctx) {
             const harnessProfile = activePolicy?.harness_profile ?? "aidlc";
             const effectivePid = args.project_id ?? boot?.projectId ?? null;
             const unitOrQuery = [args.query, args.unit].filter(Boolean).join(" ");
-            const globalRules = ctx.rules.list({
+            const ruleLimit = Math.min(args.limit, 10);
+            const matchedRules = ctx.rules.list({
                 query: args.query,
                 harness: harnessProfile,
                 extension: args.language ?? null,
                 enabledOnly: true,
                 detailLevel: args.detail_level,
                 includeLinks: args.include_links,
-                limit: Math.min(args.limit, 10),
+                limit: ruleLimit,
             });
+            const isSpecStage = stage === "requirements-analyst" || stage === "spec";
+            let globalRules = matchedRules;
+            if (isSpecStage || (args.query.trim() && matchedRules.length === 0)) {
+                const allActiveRules = ctx.rules.list({
+                    query: "",
+                    harness: harnessProfile,
+                    extension: args.language ?? null,
+                    enabledOnly: true,
+                    detailLevel: args.detail_level,
+                    includeLinks: args.include_links,
+                    limit: Math.max(ruleLimit, 20),
+                });
+                if (isSpecStage) {
+                    const seenIds = new Set();
+                    const mergedRules = [];
+                    for (const r of allActiveRules) {
+                        if (r.enforcement === "required") {
+                            const id = String(r.id ?? "");
+                            if (!id || !seenIds.has(id)) {
+                                if (id)
+                                    seenIds.add(id);
+                                mergedRules.push(r);
+                            }
+                        }
+                    }
+                    for (const r of matchedRules) {
+                        const id = String(r.id ?? "");
+                        if (!id || !seenIds.has(id)) {
+                            if (id)
+                                seenIds.add(id);
+                            mergedRules.push(r);
+                        }
+                    }
+                    if (mergedRules.length === 0) {
+                        mergedRules.push(...allActiveRules);
+                    }
+                    globalRules = mergedRules.slice(0, ruleLimit);
+                }
+                else {
+                    globalRules = allActiveRules.slice(0, ruleLimit);
+                }
+            }
             const stageKinds = STAGE_MEMORY_KINDS[stage] ?? ["context", "structural_decision"];
             let memRes = ctx.searchEngine.search({
                 target: "memory",
@@ -1457,7 +1500,7 @@ export function createMcpServer(ctx) {
                 });
             }
             const activeDecisions = Array.isArray(memRes.hits) ? memRes.hits : [];
-            const kbRes = ctx.searchEngine.search({
+            let kbRes = ctx.searchEngine.search({
                 target: "code_knowledge",
                 query: unitOrQuery,
                 projectId: effectivePid,
@@ -1472,6 +1515,23 @@ export function createMcpServer(ctx) {
                 includeStale: args.include_stale,
                 limit: Math.max(args.limit, 10),
             });
+            if (unitOrQuery.trim() && (!Array.isArray(kbRes.hits) || kbRes.hits.length === 0)) {
+                kbRes = ctx.searchEngine.search({
+                    target: "code_knowledge",
+                    query: "",
+                    projectId: effectivePid,
+                    language: args.language ?? null,
+                    framework: args.framework ?? null,
+                    scope: "all",
+                    status: "active",
+                    mode: "fts",
+                    detailLevel: args.detail_level,
+                    includeLinks: false,
+                    maxAgeDays: args.max_age_days ?? null,
+                    includeStale: args.include_stale,
+                    limit: Math.max(args.limit, 10),
+                });
+            }
             const rawPitfalls = Array.isArray(kbRes.hits)
                 ? [...kbRes.hits]
                 : [];
