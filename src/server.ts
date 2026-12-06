@@ -1048,7 +1048,8 @@ const STAGE_MEMORY_KINDS: Record<string, string[]> = {
   "builder-check": ["business_decision", "structural_decision", "convention", "context"],
   plan: ["context", "structural_decision"],
   build: ["context", "structural_decision"],
-  "workflow-planner": ["context", "structural_decision"],
+  "workflow-planner": ["business_decision", "structural_decision", "context"],
+  "unit-decomposer": ["business_decision", "structural_decision", "context"],
   "code-generator": ["context", "structural_decision"],
   "build-test-agent": ["context", "structural_decision"],
   review: ["structural_decision", "convention"],
@@ -1066,6 +1067,8 @@ const REQUIRE_MANDATORY_RULES_STAGES = new Set([
   "story-writer",
   "arch-pass",
   "arch-pass-agent",
+  "workflow-planner",
+  "unit-decomposer",
 ]);
 
 const UI_DESIGN_STAGES = new Set([
@@ -1486,6 +1489,7 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
             "plan",
             "build",
             "workflow-planner",
+            "unit-decomposer",
             "code-generator",
             "build-test-agent",
             "review",

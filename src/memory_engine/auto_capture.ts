@@ -292,6 +292,132 @@ export class AutoCapture {
       }
     }
 
+    if (opts.template === "plan-index") {
+      const v = opts.variables;
+      const runId = String(v.run_id ?? "").trim();
+      const mode = String(v.mode ?? "").trim();
+      const waveCount = v.wave_count ?? "";
+      const maxParallel = v.max_parallel ?? "";
+      const orchMode = String(v.orchestration_mode ?? "").trim();
+      const title =
+        String(v.title ?? "").trim() || (runId ? `Plan Index (${runId})` : "Plan Index");
+
+      const unitsSummary = Array.isArray(v.units)
+        ? v.units
+            .slice(0, 16)
+            .map((raw) => {
+              if (typeof raw === "string") return raw.trim();
+              if (!raw || typeof raw !== "object") return "";
+              const u = raw as Record<string, unknown>;
+              const name = String(u.name ?? u.unit ?? "").trim();
+              const wave = u.wave !== undefined ? `w${String(u.wave)}` : "";
+              const role = String(u.model_role ?? "").trim();
+              const size = String(u.size ?? "").trim();
+              const meta = [wave, role, size].filter(Boolean).join("/");
+              return [name, meta ? `(${meta})` : ""].filter(Boolean).join(" ");
+            })
+            .filter(Boolean)
+            .join("; ")
+        : formatCaptureField("units", v.units)?.replace(/^units:\s*/, "") ?? "";
+
+      const summaryParts = [
+        runId ? `run=${runId}` : "",
+        mode ? `mode=${mode}` : "",
+        waveCount !== "" ? `waves=${String(waveCount)}` : "",
+        maxParallel !== "" ? `max_parallel=${String(maxParallel)}` : "",
+        orchMode ? `orch=${orchMode}` : "",
+      ].filter(Boolean);
+      const summary = summaryParts.join(" | ") || title;
+
+      const detailLines = [
+        summaryParts.length > 0 ? summaryParts.join(" | ") : null,
+        unitsSummary ? `units: ${unitsSummary}` : null,
+        formatCaptureField("global_constraints", v.global_constraints),
+        formatCaptureField("review_focus", v.review_focus),
+      ].filter((x): x is string => Boolean(x));
+
+      const rawTags = Array.isArray(v.tags) ? v.tags.map((t) => String(t)) : [];
+      const planTags = Array.from(
+        new Set(["plan", "plan_index", runId, ...rawTags].filter(Boolean))
+      );
+
+      const res = this.memory.upsert({
+        projectId: opts.projectId,
+        kind: "context",
+        title,
+        summary: summary.slice(0, 400),
+        details: detailLines.length > 0 ? detailLines.join("\n").slice(0, 2000) : null,
+        tags: planTags,
+        sourceFiles: [opts.relPath],
+        projectRoot: path.resolve(opts.workspaceRoot),
+      });
+      capturedIds.push(res.id);
+      if (capturedIds.length > 0) {
+        return capturedIds;
+      }
+    }
+
+    if (opts.template === "unit-plan") {
+      const v = opts.variables;
+      const runId = String(v.run_id ?? "").trim();
+      const unit = String(v.unit ?? path.basename(opts.relPath, ".plan.md")).trim();
+      const wave = v.wave ?? "";
+      const modelRole = String(v.model_role ?? "").trim();
+      const size = String(v.size ?? "").trim();
+      const orch = String(v.orchestration ?? v.orchestration_mode ?? "").trim();
+      const title = String(v.title ?? "").trim() || `Unit Plan: ${unit}`;
+
+      const taskTitles = Array.isArray(v.tasks)
+        ? v.tasks
+            .slice(0, 16)
+            .map((raw) => {
+              if (typeof raw === "string") return raw.trim();
+              if (!raw || typeof raw !== "object") return "";
+              const t = raw as Record<string, unknown>;
+              return String(t.title ?? t.name ?? t.id ?? "").trim();
+            })
+            .filter(Boolean)
+            .join("; ")
+        : formatCaptureField("tasks", v.tasks)?.replace(/^tasks:\s*/, "") ?? "";
+
+      const summaryParts = [
+        `unit=${unit}`,
+        runId ? `run=${runId}` : "",
+        wave !== "" ? `wave=${String(wave)}` : "",
+        modelRole ? `role=${modelRole}` : "",
+        size ? `size=${size}` : "",
+        orch ? `orch=${orch}` : "",
+      ].filter(Boolean);
+      const summary = summaryParts.join(" | ");
+
+      const detailLines = [
+        summaryParts.join(" | "),
+        formatCaptureField("files", v.files),
+        formatCaptureField("interfaces", v.interfaces),
+        taskTitles ? `tasks: ${taskTitles}` : null,
+      ].filter((x): x is string => Boolean(x));
+
+      const rawTags = Array.isArray(v.tags) ? v.tags.map((t) => String(t)) : [];
+      const unitTags = Array.from(
+        new Set(["plan", "unit_plan", runId, unit, ...rawTags].filter(Boolean))
+      );
+
+      const res = this.memory.upsert({
+        projectId: opts.projectId,
+        kind: "context",
+        title,
+        summary: summary.slice(0, 400),
+        details: detailLines.length > 0 ? detailLines.join("\n").slice(0, 1500) : null,
+        tags: unitTags,
+        sourceFiles: [opts.relPath],
+        projectRoot: path.resolve(opts.workspaceRoot),
+      });
+      capturedIds.push(res.id);
+      if (capturedIds.length > 0) {
+        return capturedIds;
+      }
+    }
+
     const lower = opts.relPath.toLowerCase();
     if (lower.endsWith(".yaml") || lower.endsWith(".yml")) {
       capturedIds.push(

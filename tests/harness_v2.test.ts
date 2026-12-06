@@ -1634,3 +1634,164 @@ test("factory-arch-pass: typed structural_decision auto-capture on architecture 
     await client.close();
   }
 });
+
+test("factory-plan: compact context auto-capture on plan-index & unit-plan, workflow-planner/unit-decomposer aliases & required rules", async () => {
+  const ws = makeTempDir("mcp2-plan-ws-");
+  const dataDir = makeTempDir("mcp2-plan-data-");
+  const dbPath = path.join(dataDir, "memory.db");
+  fs.mkdirSync(path.join(ws, ".factory", "config"), { recursive: true });
+  fs.mkdirSync(path.join(ws, "core", "templates"), { recursive: true });
+  fs.writeFileSync(path.join(ws, ".factory", "config", "mcp.yaml"), "profiles: {}\n", "utf8");
+  fs.writeFileSync(
+    path.join(ws, "core", "templates", "plan-index.md.eta"),
+    "# Plan <%= it.run_id %>\nMode: <%= it.mode %>\n",
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(ws, "core", "templates", "unit-plan.md.eta"),
+    "# Unit <%= it.unit %>\n- [ ] Task 1\n",
+    "utf8"
+  );
+
+  const settings = loadSettings({ dbPath });
+  const cliJs = path.join(settings.packageRoot, "dist", "cli.js");
+  const client = new Client({ name: "hv2-plan-e2e", version: "0.3.1" });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [cliJs, "--transport", "stdio", "--db", dbPath, "--workspace", ws],
+  });
+  await client.connect(transport);
+  try {
+    const execRes = await client.callTool({
+      name: "execute",
+      arguments: {
+        workspace_root: ws,
+        ops: [
+          {
+            op: "rule.upsert",
+            rule_key: "r-plan-req",
+            title: "Wave Dependency Verification",
+            instruction: "Each unit plan must list explicit file ownership and interfaces.",
+            enforcement: "required",
+            applies_to_harnesses: ["aidlc"],
+          },
+          {
+            op: "memory.upsert",
+            kind: "business_decision",
+            title: "Product Checkout Goal",
+            summary: "Zero-downtime checkout migration.",
+          },
+          { op: "design_system.configure", name: "Acme", slug: "acme" },
+          {
+            op: "design_system.upsert",
+            system_slug: "acme",
+            category: "color",
+            title: "Brand Slate",
+            tokens: { "color.slate": "#334155" },
+          },
+          {
+            op: "doc.create",
+            template: "plan-index",
+            path: "@docs/runs/r-plan-1/plan/index.md",
+            vars: {
+              run_id: "r-plan-1",
+              mode: "greenfield",
+              wave_count: 2,
+              max_parallel: 3,
+              orchestration_mode: "swarm",
+              units: [
+                { name: "auth", wave: 1, model_role: "coder", size: "M" },
+                { name: "billing", wave: 2, model_role: "coder", size: "L" },
+              ],
+              global_constraints: ["No breaking DB migrations"],
+              review_focus: ["Auth token rotation"],
+            },
+          },
+          {
+            op: "doc.create",
+            template: "unit-plan",
+            path: "@docs/runs/r-plan-1/plan/auth.plan.md",
+            vars: {
+              run_id: "r-plan-1",
+              unit: "auth",
+              wave: 1,
+              model_role: "coder",
+              size: "M",
+              orchestration: "swarm",
+              files: ["src/auth/jwt.ts", "src/auth/session.ts"],
+              interfaces: ["AuthService.issueToken"],
+              tasks: [
+                { id: "T1", title: "Implement JWT signer" },
+                { id: "T2", title: "Add refresh token rotation" },
+              ],
+            },
+          },
+        ],
+      },
+    });
+    assert.notEqual(execRes.isError, true);
+    const execPayload = JSON.parse(String((execRes.content[0] as { text?: string }).text)) as {
+      results: Array<{ op: string; path?: string; captured_memory_ids?: string[] }>;
+    };
+    const docCreates = execPayload.results.filter((r) => r.op === "doc.create");
+    assert.equal(docCreates.length, 2);
+    assert.equal(docCreates[0]?.captured_memory_ids?.length, 1);
+    assert.equal(docCreates[1]?.captured_memory_ids?.length, 1);
+
+    for (const stage of ["workflow-planner", "unit-decomposer"] as const) {
+      const res = await client.callTool({
+        name: "search",
+        arguments: {
+          target: "stage_bundle",
+          stage,
+          ui: true,
+          query: "completely unrelated keywords",
+          workspace_root: ws,
+        },
+      });
+      const bundle = JSON.parse(String((res.content[0] as { text?: string }).text)) as {
+        stage: string;
+        global_rules: Array<{ rule_key: string }>;
+        active_decisions: Array<{ kind: string; title: string; tags?: string[] }>;
+        design_tokens: unknown[];
+      };
+      assert.equal(bundle.stage, stage);
+      assert.ok(bundle.global_rules.some((r) => r.rule_key === "r-plan-req"));
+      assert.equal(bundle.design_tokens.length, 0);
+      assert.ok(
+        bundle.active_decisions.some(
+          (d) => d.kind === "business_decision" && d.title === "Product Checkout Goal"
+        )
+      );
+      const idxMem = bundle.active_decisions.find((d) => d.tags?.includes("plan_index"));
+      assert.ok(idxMem);
+      assert.equal(idxMem?.kind, "context");
+      assert.ok(idxMem?.tags?.includes("r-plan-1"));
+
+      const unitMem = bundle.active_decisions.find((d) => d.tags?.includes("unit_plan"));
+      assert.ok(unitMem);
+      assert.equal(unitMem?.kind, "context");
+      assert.ok(unitMem?.tags?.includes("auth"));
+    }
+
+    const fullUnitRes = await client.callTool({
+      name: "search",
+      arguments: {
+        target: "memory",
+        query: "Unit Plan auth",
+        detail_level: "full",
+        workspace_root: ws,
+      },
+    });
+    const fullUnitPayload = JSON.parse(
+      String((fullUnitRes.content[0] as { text?: string }).text)
+    ) as { hits: Array<{ title: string; details?: string }> };
+    const unitHit = fullUnitPayload.hits.find((h) => h.title === "Unit Plan: auth");
+    assert.ok(unitHit?.details?.includes("src/auth/jwt.ts"));
+    assert.ok(unitHit?.details?.includes("AuthService.issueToken"));
+    assert.ok(unitHit?.details?.includes("Implement JWT signer"));
+    assert.ok((unitHit?.details?.length ?? 0) <= 1500);
+  } finally {
+    await client.close();
+  }
+});
