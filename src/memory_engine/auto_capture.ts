@@ -478,6 +478,139 @@ export class AutoCapture {
       }
     }
 
+    if (opts.template === "review-issues") {
+      const v = opts.variables;
+      const runId = String(v.run_id ?? "").trim();
+      const verdict = String(v.verdict ?? v.status ?? "unknown").trim();
+      const title =
+        String(v.title ?? "").trim() || (runId ? `Review ${runId}: ${verdict}` : `Review: ${verdict}`);
+
+      const rawFindings: Array<Record<string, unknown>> = [];
+      if (Array.isArray(v.findings)) {
+        for (const f of v.findings) {
+          if (f && typeof f === "object") rawFindings.push(f as Record<string, unknown>);
+        }
+      }
+      if (Array.isArray(v.reviewers)) {
+        for (const rev of v.reviewers) {
+          if (rev && typeof rev === "object" && Array.isArray((rev as Record<string, unknown>).findings)) {
+            for (const f of (rev as Record<string, unknown>).findings as unknown[]) {
+              if (f && typeof f === "object") rawFindings.push(f as Record<string, unknown>);
+            }
+          }
+        }
+      }
+
+      const counts = { P0: 0, P1: 0, P2: 0, P3: 0 };
+      const findingLines: string[] = [];
+      for (const f of rawFindings) {
+        const sev = String(f.severity ?? f.priority ?? "").trim().toUpperCase();
+        if (sev === "P0" || sev === "CRITICAL") counts.P0 += 1;
+        else if (sev === "P1" || sev === "HIGH") counts.P1 += 1;
+        else if (sev === "P2" || sev === "MEDIUM") counts.P2 += 1;
+        else if (sev === "P3" || sev === "LOW") counts.P3 += 1;
+
+        if (findingLines.length < 10) {
+          const unit = String(f.unit ?? "").trim();
+          const file = String(f.file ?? f.path ?? "").trim();
+          const line = f.line !== undefined && f.line !== null ? `:${String(f.line)}` : "";
+          const rec = String(f.recommendation ?? f.message ?? f.title ?? "").trim();
+          const loc = `${file}${line}`.trim();
+          const head = [sev ? `[${sev}]` : "", unit, loc].filter(Boolean).join(" ");
+          findingLines.push(rec ? `${head} — ${rec}` : head);
+        }
+      }
+
+      const unverifiedCount = Array.isArray(v.unverified)
+        ? v.unverified.length
+        : typeof v.unverified === "number"
+          ? v.unverified
+          : 0;
+
+      const summary = [
+        runId ? `run=${runId}` : "",
+        `verdict=${verdict}`,
+        `P0=${counts.P0} P1=${counts.P1} P2=${counts.P2} P3=${counts.P3}`,
+        `unverified=${unverifiedCount}`,
+      ]
+        .filter(Boolean)
+        .join(" | ");
+
+      const detailLines = [
+        summary,
+        findingLines.length > 0 ? `findings:\n${findingLines.join("\n")}` : null,
+      ].filter((x): x is string => Boolean(x));
+
+      const rawTags = Array.isArray(v.tags) ? v.tags.map((t) => String(t)) : [];
+      const reviewTags = Array.from(
+        new Set(["review", "review_issues", runId, verdict, ...rawTags].filter(Boolean))
+      );
+
+      const res = this.memory.upsert({
+        projectId: opts.projectId,
+        kind: "context",
+        title,
+        summary: summary.slice(0, 400),
+        details: detailLines.length > 0 ? detailLines.join("\n").slice(0, 1800) : null,
+        tags: reviewTags,
+        sourceFiles: [opts.relPath],
+        projectRoot: path.resolve(opts.workspaceRoot),
+      });
+      capturedIds.push(res.id);
+      if (capturedIds.length > 0) {
+        return capturedIds;
+      }
+    }
+
+    if (opts.template === "changelog") {
+      const v = opts.variables;
+      const releaseVersion = String(v.release_version ?? v.version ?? "").trim();
+      const date = String(v.date ?? "").trim();
+      const title =
+        String(v.title ?? "").trim() ||
+        (releaseVersion ? `Changelog ${releaseVersion}` : "Changelog");
+
+      const summary = [
+        releaseVersion ? `version=${releaseVersion}` : "",
+        date ? `date=${date}` : "",
+        Array.isArray(v.added) ? `added=${v.added.length}` : "",
+        Array.isArray(v.changed) ? `changed=${v.changed.length}` : "",
+        Array.isArray(v.fixed) ? `fixed=${v.fixed.length}` : "",
+        Array.isArray(v.removed) ? `removed=${v.removed.length}` : "",
+      ]
+        .filter(Boolean)
+        .join(" | ") || title;
+
+      const detailLines = [
+        summary,
+        formatCaptureField("added", v.added),
+        formatCaptureField("changed", v.changed),
+        formatCaptureField("fixed", v.fixed),
+        formatCaptureField("removed", v.removed),
+        formatCaptureField("adrs", v.adrs),
+      ].filter((x): x is string => Boolean(x));
+
+      const rawTags = Array.isArray(v.tags) ? v.tags.map((t) => String(t)) : [];
+      const shipTags = Array.from(
+        new Set(["ship", "changelog", releaseVersion, ...rawTags].filter(Boolean))
+      );
+
+      const res = this.memory.upsert({
+        projectId: opts.projectId,
+        kind: "context",
+        title,
+        summary: summary.slice(0, 400),
+        details: detailLines.length > 0 ? detailLines.join("\n").slice(0, 1500) : null,
+        tags: shipTags,
+        sourceFiles: [opts.relPath],
+        projectRoot: path.resolve(opts.workspaceRoot),
+      });
+      capturedIds.push(res.id);
+      if (capturedIds.length > 0) {
+        return capturedIds;
+      }
+    }
+
     const lower = opts.relPath.toLowerCase();
     if (lower.endsWith(".yaml") || lower.endsWith(".yml")) {
       capturedIds.push(

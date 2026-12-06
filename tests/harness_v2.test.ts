@@ -1020,7 +1020,8 @@ test("cross-audit alignment: canonical state-machine stage aliases, outline budg
     };
     assert.equal(revBundle.stage, "reviewer-pool");
     assert.ok(revBundle.active_decisions.some((d) => d.kind === "convention"));
-    assert.equal(revBundle.active_decisions.some((d) => d.kind === "business_decision"), false);
+    assert.ok(revBundle.active_decisions.some((d) => d.kind === "business_decision"));
+    assert.ok(revBundle.active_decisions.some((d) => d.kind === "context"));
   } finally {
     await client.close();
   }
@@ -1967,6 +1968,226 @@ test("factory-build: compact qa-report auto-capture, implementer/task-reviewer/f
     assert.ok(qaHit?.details?.includes("unit-tests:fail"));
     assert.ok(qaHit?.details?.includes("repro_commands:"));
     assert.ok((qaHit?.details?.length ?? 0) <= 1500);
+  } finally {
+    await client.close();
+  }
+});
+
+test("factory-review & factory-ship: compact review-issues/changelog auto-capture, reviewer-* & ship-agent stage_bundle + UI gating", async () => {
+  const ws = makeTempDir("mcp2-revship-ws-");
+  const dataDir = makeTempDir("mcp2-revship-data-");
+  const dbPath = path.join(dataDir, "memory.db");
+  fs.mkdirSync(path.join(ws, ".factory", "config"), { recursive: true });
+  fs.mkdirSync(path.join(ws, "core", "templates"), { recursive: true });
+  fs.writeFileSync(path.join(ws, ".factory", "config", "mcp.yaml"), "profiles: {}\n", "utf8");
+  fs.writeFileSync(
+    path.join(ws, "core", "templates", "review-issues.md.eta"),
+    "# Review <%= it.run_id %> (<%= it.verdict %>)\n",
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(ws, "core", "templates", "changelog.md.eta"),
+    "## [<%= it.release_version %>] - <%= it.date %>\n",
+    "utf8"
+  );
+  fs.writeFileSync(path.join(ws, "CHANGELOG.md"), "# Changelog\n\n## [Unreleased]\n", "utf8");
+
+  const settings = loadSettings({ dbPath });
+  const cliJs = path.join(settings.packageRoot, "dist", "cli.js");
+  const client = new Client({ name: "hv2-revship-e2e", version: "0.3.1" });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [cliJs, "--transport", "stdio", "--db", dbPath, "--workspace", ws],
+  });
+  await client.connect(transport);
+  try {
+    const execRes = await client.callTool({
+      name: "execute",
+      arguments: {
+        workspace_root: ws,
+        ops: [
+          {
+            op: "rule.upsert",
+            rule_key: "r-revship-req",
+            title: "Verify Security & Changelog",
+            instruction: "Reviewers and ship-agent must verify required checks.",
+            enforcement: "required",
+            applies_to_harnesses: ["aidlc"],
+          },
+          {
+            op: "memory.upsert",
+            kind: "business_decision",
+            title: "Release SLA",
+            summary: "Zero P0 issues before release.",
+          },
+          { op: "design_system.configure", name: "Acme", slug: "acme" },
+          {
+            op: "design_system.upsert",
+            system_slug: "acme",
+            category: "color",
+            title: "Ship Primary",
+            tokens: { "color.primary": "#2563EB" },
+          },
+          {
+            op: "doc.create",
+            template: "review-issues",
+            path: "@docs/runs/r-rev-1/review/issues.md",
+            vars: {
+              run_id: "r-rev-1",
+              verdict: "PASS_WITH_WARNINGS",
+              reviewers: [
+                {
+                  name: "reviewer-security",
+                  findings: [
+                    {
+                      severity: "P1",
+                      unit: "auth",
+                      file: "src/auth.ts",
+                      line: 42,
+                      recommendation: "Enforce audience claim in JWT verify",
+                    },
+                  ],
+                },
+                {
+                  name: "reviewer-performance",
+                  findings: [
+                    {
+                      severity: "P2",
+                      unit: "billing",
+                      file: "src/ledger.ts",
+                      line: 18,
+                      recommendation: "Batch SQLite inserts inside transaction",
+                    },
+                  ],
+                },
+              ],
+              unverified: ["edge-cache"],
+            },
+          },
+          {
+            op: "md.section",
+            path: "CHANGELOG.md",
+            section: "[1.0.0] - 2026-12-07",
+            template: "changelog",
+            vars: {
+              release_version: "1.0.0",
+              date: "2026-12-07",
+              added: ["Multi-tenant invoicing"],
+              changed: ["Faster search bundle"],
+              fixed: ["JWT audience validation"],
+              removed: ["Legacy v1 adapter"],
+              adrs: ["ADR-0001"],
+            },
+            mode: "upsert",
+            level: 2,
+          },
+        ],
+      },
+    });
+    assert.notEqual(execRes.isError, true);
+    const execPayload = JSON.parse(String((execRes.content[0] as { text?: string }).text)) as {
+      results: Array<{ op: string; captured_memory_ids?: string[] }>;
+    };
+    const revCreate = execPayload.results.find((r) => r.op === "doc.create");
+    const chgPatch = execPayload.results.find((r) => r.op === "md.section");
+    assert.equal(revCreate?.captured_memory_ids?.length, 1);
+    assert.equal(chgPatch?.captured_memory_ids?.length, 1);
+
+    // 1. reviewer-code (with ui=true) gets required rules, business_decision, review context & design_tokens
+    const codeRevBundle = JSON.parse(
+      String(
+        (
+          (
+            await client.callTool({
+              name: "search",
+              arguments: {
+                target: "stage_bundle",
+                stage: "reviewer-code",
+                ui: true,
+                query: "completely unrelated keywords",
+                workspace_root: ws,
+              },
+            })
+          ).content[0] as { text?: string }
+        ).text
+      )
+    ) as {
+      stage: string;
+      global_rules: Array<{ rule_key: string }>;
+      active_decisions: Array<{ kind: string; title: string }>;
+      design_tokens: Array<{ title: string }>;
+    };
+    assert.equal(codeRevBundle.stage, "reviewer-code");
+    assert.ok(codeRevBundle.global_rules.some((r) => r.rule_key === "r-revship-req"));
+    assert.ok(codeRevBundle.active_decisions.some((d) => d.kind === "business_decision"));
+    assert.ok(codeRevBundle.active_decisions.some((d) => d.title === "Review r-rev-1: PASS_WITH_WARNINGS"));
+    assert.ok(codeRevBundle.design_tokens.some((d) => d.title === "Ship Primary"));
+
+    // 2. reviewer-security & ship-agent (even with ui=true) get required rules & context, but keep design_tokens=[]
+    for (const stage of ["reviewer-security", "ship-agent"] as const) {
+      const bundle = JSON.parse(
+        String(
+          (
+            (
+              await client.callTool({
+                name: "search",
+                arguments: {
+                  target: "stage_bundle",
+                  stage,
+                  ui: true,
+                  query: "completely unrelated keywords",
+                  workspace_root: ws,
+                },
+              })
+            ).content[0] as { text?: string }
+          ).text
+        )
+      ) as {
+        stage: string;
+        global_rules: Array<{ rule_key: string }>;
+        active_decisions: Array<{ kind: string; title: string }>;
+        design_tokens: unknown[];
+      };
+      assert.equal(bundle.stage, stage);
+      assert.ok(bundle.global_rules.some((r) => r.rule_key === "r-revship-req"));
+      assert.equal(bundle.design_tokens.length, 0);
+      assert.ok(bundle.active_decisions.some((d) => d.kind === "context"));
+    }
+
+    // 3. Verify compact details on review-issues & changelog entries
+    const revFull = JSON.parse(
+      String(
+        (
+          (
+            await client.callTool({
+              name: "search",
+              arguments: { target: "memory", query: "Review r-rev-1", detail_level: "full", workspace_root: ws },
+            })
+          ).content[0] as { text?: string }
+        ).text
+      )
+    ) as { hits: Array<{ title: string; details?: string }> };
+    const revHit = revFull.hits.find((h) => h.title === "Review r-rev-1: PASS_WITH_WARNINGS");
+    assert.ok(revHit?.details?.includes("P0=0 P1=1 P2=1 P3=0"));
+    assert.ok(revHit?.details?.includes("[P1] auth src/auth.ts:42"));
+    assert.ok((revHit?.details?.length ?? 0) <= 1800);
+
+    const chgFull = JSON.parse(
+      String(
+        (
+          (
+            await client.callTool({
+              name: "search",
+              arguments: { target: "memory", query: "Changelog 1.0.0", detail_level: "full", workspace_root: ws },
+            })
+          ).content[0] as { text?: string }
+        ).text
+      )
+    ) as { hits: Array<{ title: string; details?: string }> };
+    const chgHit = chgFull.hits.find((h) => h.title === "Changelog 1.0.0");
+    assert.ok(chgHit?.details?.includes("Multi-tenant invoicing"));
+    assert.ok(chgHit?.details?.includes("ADR-0001"));
+    assert.ok((chgHit?.details?.length ?? 0) <= 1500);
   } finally {
     await client.close();
   }

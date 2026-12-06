@@ -372,7 +372,10 @@ async function runOp(ctx, item, wsRoot, pid, prefs, extraTemplateDirs, dryRun) {
                 const bytesInputVars = Buffer.byteLength(typeof inputPayload === "string" ? inputPayload : JSON.stringify(inputPayload), "utf8");
                 ctx.db.recordTokenMetrics(bytesInputVars, Number(res.bytes ?? 0));
             }
-            return maybeAutoCapture(ctx, item, wsRoot, pid ?? deriveProjectId(wsRoot), dryRun, autoCaptureEnabled, res);
+            const docMeta = tplName === "changelog" || tplName === "questions-round" || tplName === "review-issues"
+                ? { template: tplName, variables: item.vars ?? {} }
+                : undefined;
+            return maybeAutoCapture(ctx, item, wsRoot, pid ?? deriveProjectId(wsRoot), dryRun, autoCaptureEnabled, res, docMeta);
         }
         case "memory.upsert": {
             if (dryRun) {
@@ -884,10 +887,14 @@ const STAGE_MEMORY_KINDS = {
     "task-reviewer": ["context", "structural_decision", "convention"],
     "fix-escalation": ["context", "structural_decision", "convention"],
     "build-test-agent": ["context", "structural_decision"],
-    review: ["structural_decision", "convention"],
-    "reviewer-pool": ["structural_decision", "convention"],
-    ship: ["business_decision", "structural_decision"],
-    "ship-agent": ["business_decision", "structural_decision"],
+    review: ["business_decision", "structural_decision", "convention", "context"],
+    "reviewer-pool": ["business_decision", "structural_decision", "convention", "context"],
+    "reviewer-code": ["business_decision", "structural_decision", "convention", "context"],
+    "reviewer-security": ["business_decision", "structural_decision", "convention", "context"],
+    "reviewer-performance": ["business_decision", "structural_decision", "convention", "context"],
+    "reviewer-simplifier": ["business_decision", "structural_decision", "convention", "context"],
+    ship: ["business_decision", "structural_decision", "context"],
+    "ship-agent": ["business_decision", "structural_decision", "context"],
 };
 const REQUIRE_MANDATORY_RULES_STAGES = new Set([
     "requirements-analyst",
@@ -905,6 +912,14 @@ const REQUIRE_MANDATORY_RULES_STAGES = new Set([
     "task-reviewer",
     "fix-escalation",
     "build-test-agent",
+    "review",
+    "reviewer-pool",
+    "reviewer-code",
+    "reviewer-security",
+    "reviewer-performance",
+    "reviewer-simplifier",
+    "ship",
+    "ship-agent",
 ]);
 const UI_DESIGN_STAGES = new Set([
     "design-pass",
@@ -913,6 +928,8 @@ const UI_DESIGN_STAGES = new Set([
     "task-reviewer",
     "build",
     "reviewer-pool",
+    "reviewer-code",
+    "reviewer-performance",
     "review",
 ]);
 const SEVERITY_RANK = {
@@ -1288,6 +1305,10 @@ export function createMcpServer(ctx) {
                 "build-test-agent",
                 "review",
                 "reviewer-pool",
+                "reviewer-code",
+                "reviewer-security",
+                "reviewer-performance",
+                "reviewer-simplifier",
                 "ship",
                 "ship-agent",
             ])
