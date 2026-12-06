@@ -6,6 +6,9 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, test } from "node:test";
 
+import { Client } from "@modelcontextprotocol/client";
+import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+
 import { bootstrapWorkspace, scanWorkspaceStack } from "../src/bootstrap.js";
 import { deriveProjectId, loadSettings } from "../src/config.js";
 import {
@@ -17,7 +20,7 @@ import {
 import { buildClientConfigSnippets } from "../src/harness_adapters.js";
 import { Database } from "../src/memory_engine/db.js";
 import { MemoryStore } from "../src/memory_engine/memory_store.js";
-import { createContext } from "../src/server.js";
+import { createContext, enforceSearchBudget } from "../src/server.js";
 
 const tempDirs: string[] = [];
 
@@ -193,5 +196,205 @@ test("detects harness-v2-factory layout (.factory, core/config/mcp.yaml), protec
     assert.ok(hits.hits.length >= 1);
   } finally {
     ctx.db.close();
+  }
+});
+
+test("compact search omits null/empty fields, truncates long summaries, and respects max_chars budget", async () => {
+  const dir = makeTempDir("mcp2-budget-");
+  const dbPath = path.join(dir, "knowledge.db");
+  const ctx = await createContext(loadSettings({ dbPath }));
+  try {
+    for (let i = 0; i < 6; i += 1) {
+      ctx.memory.upsert({
+        kind: "structural_decision",
+        title: `Decisión compacta número ${i}`,
+        summary: `Resumen largo ${i}: ` + "detalle repetido ".repeat(25),
+      });
+    }
+
+    const compactRes = ctx.searchEngine.search({
+      target: "memory",
+      query: "Decisión compacta",
+      detailLevel: "compact",
+      limit: 6,
+    });
+    assert.equal(compactRes.hits.length, 6);
+    const firstHit = compactRes.hits[0]!;
+    assert.equal("project_id" in firstHit, false);
+    assert.equal("tags" in firstHit, false);
+    assert.ok(String(firstHit.summary).length <= 240);
+
+    const fullRes = ctx.searchEngine.search({
+      target: "memory",
+      query: "Decisión compacta",
+      detailLevel: "full",
+      limit: 1,
+    });
+    assert.ok(String(fullRes.hits[0]?.summary).length > 300);
+
+    const trimmed = enforceSearchBudget(compactRes, 450) as {
+      hits: unknown[];
+      budget_truncated?: boolean;
+      omitted_count?: number;
+    };
+    assert.equal(trimmed.budget_truncated, true);
+    assert.ok((trimmed.omitted_count ?? 0) >= 1);
+    assert.ok(trimmed.hits.length >= 1 && trimmed.hits.length < 6);
+  } finally {
+    ctx.db.close();
+  }
+});
+
+test("TemplateEngine catalog handles .md.eta & ignores README.md, scopes ADR status default, and md.section renders template+vars", async () => {
+  const dir = makeTempDir("mcp2-tpl-mdeta-");
+  const ws = path.join(dir, "hv2-proj");
+  const tplDir = path.join(ws, "core", "templates");
+  fs.mkdirSync(path.join(ws, ".factory"), { recursive: true });
+  fs.mkdirSync(tplDir, { recursive: true });
+  fs.writeFileSync(path.join(tplDir, "README.md"), "# Templates guide (informative)\n", "utf8");
+
+  fs.writeFileSync(
+    path.join(tplDir, "qa-report.md.eta"),
+    [
+      "<%",
+      "const qaStatus = it.qa_status ?? it.status ?? 'pass';",
+      "const rows = (it.checks ?? []).map(c => `| ${c.name} | ${c.result} |`).join('\\n');",
+      "_%>---",
+      "kind: qa_report",
+      "status: <%= qaStatus %>",
+      "---",
+      "",
+      "| Paso | Resultado |",
+      "|---|---|",
+      "<%= rows %>",
+      "",
+    ].join("\n"),
+    "utf8"
+  );
+
+  fs.writeFileSync(
+    path.join(tplDir, "questions.md.eta"),
+    [
+      "# Preguntas",
+      "",
+      "## Ronda <%= Number(it.round ?? 1) %>",
+      "### Question: <%= it.first_q ?? 'Confirmar' %>",
+      "[Answer]: ",
+      "",
+    ].join("\n"),
+    "utf8"
+  );
+
+  fs.writeFileSync(
+    path.join(tplDir, "questions-round.md.eta"),
+    [
+      "<%",
+      "const blocks = (it.questions ?? []).map(q => `### Question: ${q.title}\\n[Answer]: ${q.answer ?? ''}`).join('\\n\\n');",
+      "_%>",
+      "<%= blocks %>",
+      "",
+    ].join("\n"),
+    "utf8"
+  );
+
+  const dbPath = path.join(dir, "knowledge.db");
+  const settings = loadSettings({ dbPath, workspace: ws });
+  const ctx = await createContext(settings);
+  try {
+    // 1. catalog includes .md.eta, excludes README.md, and extracts Eta vars
+    const items = ctx.templates.catalog([tplDir]);
+    assert.equal(items.some((t) => String(t.template).toLowerCase() === "readme.md"), false);
+    const qaMeta = items.find((t) => t.template === "qa-report") as
+      | { ext?: string; optional?: string[]; source?: string }
+      | undefined;
+    assert.equal(qaMeta?.ext, ".md");
+    assert.equal(qaMeta?.source, "workspace");
+    assert.ok(qaMeta?.optional?.includes("checks"));
+
+    // 2. status: "Accepted" does NOT leak into qa-report, and GFM table has no blank lines
+    ctx.templates.createFile({
+      workspaceRoot: ws,
+      path: "aidlc-docs/runs/r1/qa/auth.md",
+      template: "qa-report",
+      extraDirs: [tplDir],
+      vars: {
+        checks: [
+          { name: "unit", result: "PASS" },
+          { name: "lint", result: "PASS" },
+        ],
+      },
+    });
+    const qaText = fs.readFileSync(path.join(ws, "aidlc-docs", "runs", "r1", "qa", "auth.md"), "utf8");
+    assert.ok(qaText.includes("status: pass"));
+    assert.equal(qaText.includes("status: Accepted"), false);
+    assert.ok(qaText.includes("| unit | PASS |\n| lint | PASS |"));
+
+    // 3. recommended_templates on aidlc preset covers harness-v2-factory writable templates
+    const aidlcPreset = getHarnessPreset("aidlc");
+    assert.ok(aidlcPreset.recommended_templates.includes("questions-round"));
+    assert.ok(aidlcPreset.recommended_templates.includes("qa-report"));
+    assert.equal(aidlcPreset.recommended_templates.includes("known-errors"), false);
+  } finally {
+    ctx.db.close();
+  }
+
+  // 4. E2E stdio: compact search(target="templates") & md.section with template+vars
+  const cliJs = path.join(settings.packageRoot, "dist", "cli.js");
+  const client = new Client({ name: "hv2-tpl-e2e", version: "0.1.0" });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [cliJs, "--transport", "stdio", "--db", dbPath, "--workspace", ws],
+  });
+  await client.connect(transport);
+  try {
+    const tplRes = await client.callTool({
+      name: "search",
+      arguments: { target: "templates", query: "qa-report", detail_level: "compact" },
+    });
+    const tplPayload = JSON.parse(String((tplRes.content[0] as { text?: string }).text)) as {
+      templates: Array<Record<string, unknown>>;
+    };
+    assert.equal(tplPayload.templates[0]?.template, "qa-report");
+    assert.equal("description" in (tplPayload.templates[0] ?? {}), false);
+
+    const execRes = await client.callTool({
+      name: "execute",
+      arguments: {
+        workspace_root: ws,
+        ops: [
+          {
+            op: "doc.create",
+            template: "questions",
+            path: "@docs/runs/r1/questions/spec.md",
+            vars: { round: 1, first_q: "¿Usar JWT?" },
+          },
+          {
+            op: "md.section",
+            path: "@docs/runs/r1/questions/spec.md",
+            section: "Ronda 2",
+            template: "questions-round",
+            vars: { questions: [{ title: "¿Rotar refresh tokens?" }] },
+            mode: "upsert",
+            level: 2,
+          },
+        ],
+      },
+    });
+    assert.notEqual(execRes.isError, true);
+    const execPayload = JSON.parse(String((execRes.content[0] as { text?: string }).text)) as {
+      results: Array<{ op: string; template?: string; section?: string }>;
+    };
+    assert.equal(execPayload.results[1]?.op, "md.section");
+    assert.equal(execPayload.results[1]?.template, "questions-round");
+
+    const qFile = fs.readFileSync(
+      path.join(ws, "aidlc-docs", "runs", "r1", "questions", "spec.md"),
+      "utf8"
+    );
+    assert.ok(qFile.includes("## Ronda 1"));
+    assert.ok(qFile.includes("## Ronda 2"));
+    assert.ok(qFile.includes("### Question: ¿Rotar refresh tokens?"));
+  } finally {
+    await client.close();
   }
 });

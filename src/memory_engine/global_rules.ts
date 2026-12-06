@@ -6,6 +6,7 @@ import { normalizeExtList, normalizeHarnessProfile } from "../file_policy.js";
 import {
   Database,
   type DbRow,
+  compactRecord,
   computeHash,
   dumpJson,
   loadJsonList,
@@ -129,8 +130,9 @@ export function formatGlobalRuleRow(
   if (detailLevel === "full") {
     item.created_at = row.created_at;
     item.updated_at = row.updated_at;
+    return item;
   }
-  return item;
+  return compactRecord(item, { instruction: 240 });
 }
 
 function matchesScopeList(ruleItems: string[], target: string | null | undefined): boolean {

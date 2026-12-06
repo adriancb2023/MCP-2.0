@@ -129,6 +129,33 @@ export const TEMPLATE_METADATA: Record<string, TemplateMeta> = {
   },
 };
 
+const IGNORED_WORKSPACE_DOC_FILES = new Set([
+  "readme.md",
+  "changelog.md",
+  "contributing.md",
+  "license.md",
+  "index.md",
+]);
+
+function extractEtaVars(rawTemplate: string): string[] {
+  const vars = new Set<string>();
+  for (const match of rawTemplate.matchAll(/\bit\.([a-zA-Z_][a-zA-Z0-9_]*)/g)) {
+    const name = match[1];
+    if (name && name !== "yamlDoc") vars.add(name);
+  }
+  return [...vars];
+}
+
+function isAdrTemplateName(templateName?: string): boolean {
+  if (!templateName) return false;
+  const stem = templateName
+    .trim()
+    .toLowerCase()
+    .replace(/\.(md|markdown|yaml|yml)(\.eta)?$/i, "")
+    .replace(/\.eta$/i, "");
+  return stem === "adr";
+}
+
 export class TemplateEngine {
   private readonly defaultEta: Eta;
   private readonly customEta: Eta | null;
@@ -150,39 +177,51 @@ export class TemplateEngine {
 
   catalog(extraDirs: string[] = []): Array<Record<string, unknown>> {
     const items: Array<Record<string, unknown>> = [];
+    const seenTemplates = new Set<string>();
     const knownFiles = new Set(Object.values(TEMPLATE_METADATA).map((m) => m.file));
 
     for (const dir of extraDirs) {
       if (!fs.existsSync(dir)) continue;
       for (const file of fs.readdirSync(dir).sort()) {
-        if (
-          file.endsWith(".yaml.eta") ||
-          file.endsWith(".yml.eta") ||
-          file.endsWith(".yml") ||
-          file.endsWith(".yaml") ||
-          file.endsWith(".md")
-        ) {
-          const isMd = file.endsWith(".md");
-          items.push({
-            template: file.replace(/\.[^.]+\.eta$/, "").replace(/\.eta$/, ""),
-            file,
-            ext:
-              file.endsWith(".yml") || file.endsWith(".yml.eta")
-                ? ".yml"
-                : isMd || file.endsWith(".md.eta")
-                  ? ".md"
-                  : ".yaml",
-            description: isMd
-              ? `Workspace Markdown template (${dir})`
-              : `Workspace YAML template (${dir})`,
-            required: [],
-            optional: [],
-          });
-        }
+        const lower = file.toLowerCase();
+        if (IGNORED_WORKSPACE_DOC_FILES.has(lower)) continue;
+
+        const isMdEta = lower.endsWith(".md.eta");
+        const isYamlEta = lower.endsWith(".yaml.eta") || lower.endsWith(".yml.eta");
+        const isYaml = lower.endsWith(".yaml") || lower.endsWith(".yml");
+        const isMd = lower.endsWith(".md");
+        if (!isMdEta && !isYamlEta && !isYaml && !isMd) continue;
+
+        const tplName = file.replace(/\.(md|markdown|yaml|yml)\.eta$/i, "").replace(/\.eta$/i, "");
+        if (seenTemplates.has(tplName)) continue;
+        seenTemplates.add(tplName);
+
+        const absFile = path.join(dir, file);
+        const optionalVars =
+          isMdEta || isYamlEta ? extractEtaVars(fs.readFileSync(absFile, "utf8")) : [];
+        const ext = lower.endsWith(".yml") || lower.endsWith(".yml.eta")
+          ? ".yml"
+          : isMd || isMdEta
+            ? ".md"
+            : ".yaml";
+
+        items.push({
+          template: tplName,
+          file,
+          ext,
+          source: "workspace",
+          description: isMd || isMdEta
+            ? `Workspace Markdown template (${dir})`
+            : `Workspace YAML template (${dir})`,
+          required: [],
+          optional: optionalVars,
+        });
       }
     }
 
     for (const [name, meta] of Object.entries(TEMPLATE_METADATA)) {
+      if (seenTemplates.has(name)) continue;
+      seenTemplates.add(name);
       items.push({ template: name, ...meta });
     }
 
@@ -190,12 +229,16 @@ export class TemplateEngine {
       if (!dir || !fs.existsSync(dir)) continue;
       for (const file of fs.readdirSync(dir).sort()) {
         if (file.endsWith(".eta") && !knownFiles.has(file)) {
+          const tplName = file.replace(/\.(md|markdown|yaml|yml)\.eta$/i, "").replace(/\.eta$/i, "");
+          if (seenTemplates.has(tplName)) continue;
+          seenTemplates.add(tplName);
           items.push({
-            template: file.replace(/\.[^.]+\.eta$/, "").replace(/\.eta$/, ""),
+            template: tplName,
             file,
+            ext: file.endsWith(".md.eta") ? ".md" : ".yaml",
             description: "Custom template",
             required: [],
-            optional: [],
+            optional: extractEtaVars(fs.readFileSync(path.join(dir, file), "utf8")),
           });
         }
       }
@@ -203,13 +246,21 @@ export class TemplateEngine {
     return items;
   }
 
-  private buildTemplateCtx(variables: Record<string, unknown>): Record<string, unknown> {
+  private buildTemplateCtx(
+    variables: Record<string, unknown>,
+    templateName?: string
+  ): Record<string, unknown> {
+    const adrDefaults = isAdrTemplateName(templateName)
+      ? {
+          number: "0001",
+          status: "Accepted",
+          consequences: [],
+          supersedes: null,
+        }
+      : {};
     return {
-      number: "0001",
-      status: "Accepted",
+      ...adrDefaults,
       date: "",
-      consequences: [],
-      supersedes: null,
       tags: [],
       stack: [],
       commands: {},
@@ -238,7 +289,7 @@ export class TemplateEngine {
   ): string | null {
     const cleanName = templateName.trim();
     const stem = cleanName.replace(/\.(md|markdown|md\.eta|yaml|yml|yaml\.eta|yml\.eta)$/i, "");
-    const ctx = this.buildTemplateCtx(variables);
+    const ctx = this.buildTemplateCtx(variables, cleanName);
     const interpolate = (rawTpl: string): string =>
       rawTpl.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_, k: string) =>
         k in ctx ? String(ctx[k] ?? "") : `{{${k}}}`
@@ -286,7 +337,7 @@ export class TemplateEngine {
       }
     }
 
-    const ctx = this.buildTemplateCtx(variables);
+    const ctx = this.buildTemplateCtx(variables, cleanName);
 
     const interpolateLegacy = (rawTpl: string): string =>
       rawTpl.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_, k: string) =>
@@ -337,6 +388,25 @@ export class TemplateEngine {
     return rendered;
   }
 
+  renderContent(opts: {
+    template: string;
+    vars?: Record<string, unknown>;
+    format?: "md" | "yaml";
+    extraDirs?: string[];
+  }): string {
+    const vars = opts.vars ?? {};
+    const extraDirs = opts.extraDirs ?? [];
+    if ((opts.format ?? "md") === "md") {
+      const nativeMd = this.renderNativeMarkdownTemplate(opts.template, vars, extraDirs);
+      if (nativeMd !== null) {
+        return nativeMd.endsWith("\n") ? nativeMd : `${nativeMd}\n`;
+      }
+      const yamlRendered = this.render(opts.template, vars, extraDirs);
+      return structuredDataToMarkdown(YAML.parse(yamlRendered));
+    }
+    return this.render(opts.template, vars, extraDirs);
+  }
+
   createFile(opts: {
     workspaceRoot: string;
     path: string;
@@ -375,21 +445,12 @@ export class TemplateEngine {
         rendered = markdownToYaml(opts.content);
       }
     } else if (opts.template && opts.template.trim()) {
-      if (resolved.outputFormat === "md") {
-        const nativeMd = this.renderNativeMarkdownTemplate(
-          opts.template,
-          opts.vars ?? {},
-          opts.extraDirs ?? []
-        );
-        if (nativeMd !== null) {
-          rendered = nativeMd.endsWith("\n") ? nativeMd : `${nativeMd}\n`;
-        } else {
-          const yamlRendered = this.render(opts.template, opts.vars ?? {}, opts.extraDirs ?? []);
-          rendered = structuredDataToMarkdown(YAML.parse(yamlRendered));
-        }
-      } else {
-        rendered = this.render(opts.template, opts.vars ?? {}, opts.extraDirs ?? []);
-      }
+      rendered = this.renderContent({
+        template: opts.template,
+        vars: opts.vars ?? {},
+        format: resolved.outputFormat,
+        extraDirs: opts.extraDirs ?? [],
+      });
     } else if (opts.vars && Object.keys(opts.vars).length > 0) {
       rendered =
         resolved.outputFormat === "md"

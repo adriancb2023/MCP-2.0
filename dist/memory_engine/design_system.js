@@ -5,7 +5,7 @@
 import YAML from "yaml";
 import { parseMarkdownSections } from "../docs_engine/md_patcher.js";
 import { structureMarkdownBody } from "../docs_engine/md_to_yaml.js";
-import { computeHash, dumpJson, loadJsonList, newId, normalizeTags, utcNow, } from "./db.js";
+import { compactRecord, computeHash, dumpJson, loadJsonList, newId, normalizeTags, utcNow, } from "./db.js";
 import { TfidfHashEmbedder, packVector, textContentHash } from "./embedders.js";
 import { getLinksForIds } from "./links.js";
 export const DESIGN_SYSTEM_CATEGORIES = [
@@ -176,8 +176,6 @@ export function formatDesignEntryRow(row, detailLevel = "compact") {
         id: row.id,
         source: "design_system",
         system_slug: row.system_slug ?? "default",
-        system_name: row.system_name ?? "Team Design System",
-        system_version: row.system_version ?? "1.0.0",
         category: row.category,
         title: row.title,
         summary: row.summary,
@@ -187,6 +185,8 @@ export function formatDesignEntryRow(row, detailLevel = "compact") {
     if (detailLevel === "full") {
         const tokens = parseJsonObject(row.tokens_json);
         const dosDonts = parseJsonObject(row.dos_donts_json);
+        item.system_name = row.system_name ?? "Team Design System";
+        item.system_version = row.system_version ?? "1.0.0";
         item.content = row.content ?? null;
         if (Object.keys(tokens).length > 0)
             item.tokens = tokens;
@@ -195,8 +195,9 @@ export function formatDesignEntryRow(row, detailLevel = "compact") {
         item.source_ref = row.source_ref ?? null;
         item.times_queried = row.times_queried ?? 0;
         item.updated_at = row.updated_at;
+        return item;
     }
-    return item;
+    return compactRecord(item, { summary: 240 });
 }
 export class DesignSystemStore {
     db;

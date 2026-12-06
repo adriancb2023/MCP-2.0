@@ -8,6 +8,9 @@ export declare function computeHash(...parts: Array<string | null | undefined>):
 export declare function normalizeTags(tags?: string[] | null): string[];
 export declare function dumpJson(data: unknown): string;
 export declare function loadJsonList(raw: string | null | undefined): string[];
+export declare function truncateCompactText(value: unknown, maxChars?: number): string;
+/** Strip null/undefined/empty values and bound long text fields for token-saving compact search payloads. */
+export declare function compactRecord(row: Record<string, unknown>, textLimits?: Record<string, number>): Record<string, unknown>;
 export type DbRow = Record<string, unknown>;
 export declare class Database {
     readonly dbPath: string;

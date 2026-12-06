@@ -1,6 +1,6 @@
 /** Project-independent general rules store (`global_rules` + `global_rules_fts`). */
 import { normalizeExtList, normalizeHarnessProfile } from "../file_policy.js";
-import { computeHash, dumpJson, loadJsonList, newId, normalizeTags, utcNow, } from "./db.js";
+import { compactRecord, computeHash, dumpJson, loadJsonList, newId, normalizeTags, utcNow, } from "./db.js";
 import { extractSearchTokens } from "./hybrid_search.js";
 import { getLinksForIds } from "./links.js";
 export const GLOBAL_RULE_CATEGORIES = [
@@ -90,8 +90,9 @@ export function formatGlobalRuleRow(row, detailLevel = "compact") {
     if (detailLevel === "full") {
         item.created_at = row.created_at;
         item.updated_at = row.updated_at;
+        return item;
     }
-    return item;
+    return compactRecord(item, { instruction: 240 });
 }
 function matchesScopeList(ruleItems, target) {
     if (!target)

@@ -766,7 +766,7 @@ MCP-2.0/
 ├── skills/
 │   └── mcp2-core/
 │       └── SKILL.md               # MCP Skill (io.modelcontextprotocol/skills)
-└── tests/                         # Suite node:test (30 tests unitarios, migraciones v6, CLI, Figma MCP sync, Harness v2 y E2E stdio/HTTP)
+└── tests/                         # Suite node:test (32 tests unitarios, migraciones v6, CLI, Figma MCP sync, Harness v2, ahorro de tokens y E2E stdio/HTTP)
 ```
 
 ---
@@ -826,4 +826,4 @@ mcp2-server --transport streamable-http --host 127.0.0.1 --port 8765 --token mi-
 - [x] **Fase 3 — Scripts de Embeddings sin LLM:** `scripts/embed_sync.mjs`, `scripts/embed_query.mjs`, proveedor `tfidf` / `@huggingface/transformers` y fusión híbrida RRF *lazy*.
 - [x] **Fase 4 — Conectividad Universal MCP, `MCP Roots`, `Prompts`, distribución GitHub & E2E:** Soporte multi-cliente (`claude-desktop`, `claude`, `cursor`, `vscode`/`copilot`, `opencode`, `windsurf`, `cline`, `roo`, `antigravity`), schemas compatibles sin `propertyNames`/`nullable`, `annotations`, `MCP roots` + modo global *unbound*, `--doctor` / `--print-config`, `/health` + Bearer token en `streamable-http` y paquete listo con `dist/` para `npm` / `pnpm` desde GitHub.
 - [x] **Fase 5 — Team Design System RAG (`dsx_*`), Figma MCP Sync, migración `SCHEMA_VERSION=6` y CLI `mcp2-design`:** Almacén `design_systems` + `design_system_entries` + `design_system_fts` + vector TF-IDF inmediato, consulta RAG vía `search(target="design_system")` y `memory://design-system`, sincronización directa MCP→MCP con Figma Desktop (`design_system.sync_mcp` / `mcp2-design sync-figma`), prompt `/design-system` (incluyendo modo `sync-figma` Agente Puente para Figma remoto OAuth), import/export (`YAML`, tokens Figma/W3C `.json` `$value`, `.md`, HTTPS) y CLI `mcp2-design`.
-- [x] **Fase 6 — Integración AIDLC / Harness v2 (`harness-v2-factory`):** Detección automática de `.factory/`, `core/config/mcp.yaml` y `aidlc-docs/`, bloqueo de `journal.yaml`/`audit.yaml`/`known-errors.md`/`.factory/**` en `HARNESS_FILE_PRESETS.aidlc`, plantillas `living-doc` y `unit-plan`, reglas de harness en `rulesMarkdown()` y snippet `harness_v2_mcp_yaml` en `mcp2-connect --print-config`.
+- [x] **Fase 6 — Integración AIDLC / Harness v2 (`harness-v2-factory`) & Ahorro de Tokens:** Detección automática de `.factory/`, `core/config/mcp.yaml` y `aidlc-docs/`, bloqueo de `journal.yaml`/`audit.yaml`/`known-errors.md`/`.factory/**` en `HARNESS_FILE_PRESETS.aidlc`, soporte completo `.md.eta` (`catalog`, `recommended_templates`, `md.section` con `template`+`vars`, aislamiento ADR defaults), respuestas `compact` sin campos vacíos + `max_chars` en `search`, plantillas `living-doc` y `unit-plan`, reglas de harness en `rulesMarkdown()` y snippet `harness_v2_mcp_yaml` en `mcp2-connect --print-config`.

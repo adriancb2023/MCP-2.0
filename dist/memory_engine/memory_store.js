@@ -1,5 +1,5 @@
 /** Memory store for project context, business decisions, and structural decisions. */
-import { computeHash, dumpJson, loadJsonList, newId, normalizeTags, utcNow, } from "./db.js";
+import { compactRecord, computeHash, dumpJson, loadJsonList, newId, normalizeTags, utcNow, } from "./db.js";
 import { createValidatedLink, getLinksForIds, LINK_RELATIONS } from "./links.js";
 export { LINK_RELATIONS };
 export const MEMORY_KINDS = [
@@ -33,8 +33,9 @@ export function formatMemoryRow(row, detailLevel = "compact") {
         item.supersedes_id = row.supersedes_id ?? null;
         item.hit_count = row.hit_count;
         item.updated_at = row.updated_at;
+        return item;
     }
-    return item;
+    return compactRecord(item, { summary: 240 });
 }
 export class MemoryStore {
     db;

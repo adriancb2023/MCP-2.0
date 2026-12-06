@@ -20,6 +20,12 @@ export declare class TemplateEngine {
     private buildTemplateCtx;
     private renderNativeMarkdownTemplate;
     render(templateName: string, variables?: Record<string, unknown>, extraDirs?: string[]): string;
+    renderContent(opts: {
+        template: string;
+        vars?: Record<string, unknown>;
+        format?: "md" | "yaml";
+        extraDirs?: string[];
+    }): string;
     createFile(opts: {
         workspaceRoot: string;
         path: string;

@@ -214,12 +214,9 @@ export function buildOnboardingPrompt(prefs: Record<string, unknown>): Record<st
     suggested_templates: preset.recommended_templates,
     format_notes: preset.format_notes,
     message_for_model:
-      `Primera interacción en el proyecto '${projectId}' (harness detectado: ${harnessProfile} — ${preset.format_notes}). ` +
-      "Antes de crear documentos (salida en `.yaml`/`.yml` y `.md`; `.json`/`.mdc` se convierten a `.yaml`), pregunta brevemente al usuario: " +
-      `(1) dónde guardar los docs/configs (sugerido: '${docsDir}' o raíz '.'), ` +
-      `(2) qué extensiones delegar al MCP (${(prefs.managed_extensions as string[] | undefined)?.join(", ") ?? ".yaml, .yml, .md"} y si restringir rutas con \`allowed_paths\` / \`blocked_paths\`), y ` +
-      "(3) si desea activar la auto-captura de memoria al crear/editar archivos (sí/no). " +
-      'Luego guarda sus preferencias con execute(ops=[{"op":"workspace.configure", ...}]).',
+      `Setup '${projectId}' (${harnessProfile}): confirma con el usuario ` +
+      `(1) docs_dir ('${docsDir}' o '.'), (2) extensiones (${(prefs.managed_extensions as string[] | undefined)?.join(",") ?? ".yaml,.yml,.md"}) y rutas, (3) auto_capture (sí/no). ` +
+      `Guarda vía execute(ops=[{"op":"workspace.configure","sync_rules":true,...}]).`,
   };
 }
 

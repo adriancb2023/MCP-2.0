@@ -10,6 +10,7 @@ import { structureMarkdownBody } from "../docs_engine/md_to_yaml.js";
 import {
   Database,
   type DbRow,
+  compactRecord,
   computeHash,
   dumpJson,
   loadJsonList,
@@ -221,8 +222,6 @@ export function formatDesignEntryRow(
     id: row.id,
     source: "design_system",
     system_slug: row.system_slug ?? "default",
-    system_name: row.system_name ?? "Team Design System",
-    system_version: row.system_version ?? "1.0.0",
     category: row.category,
     title: row.title,
     summary: row.summary,
@@ -233,14 +232,17 @@ export function formatDesignEntryRow(
   if (detailLevel === "full") {
     const tokens = parseJsonObject(row.tokens_json);
     const dosDonts = parseJsonObject(row.dos_donts_json);
+    item.system_name = row.system_name ?? "Team Design System";
+    item.system_version = row.system_version ?? "1.0.0";
     item.content = row.content ?? null;
     if (Object.keys(tokens).length > 0) item.tokens = tokens;
     if (Object.keys(dosDonts).length > 0) item.dos_donts = dosDonts;
     item.source_ref = row.source_ref ?? null;
     item.times_queried = row.times_queried ?? 0;
     item.updated_at = row.updated_at;
+    return item;
   }
-  return item;
+  return compactRecord(item, { summary: 240 });
 }
 
 export class DesignSystemStore {

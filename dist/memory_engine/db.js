@@ -351,6 +351,31 @@ export function loadJsonList(raw) {
         return [];
     }
 }
+export function truncateCompactText(value, maxChars = 240) {
+    const clean = String(value ?? "").replace(/\s+/g, " ").trim();
+    if (clean.length <= maxChars)
+        return clean;
+    return `${clean.slice(0, Math.max(1, maxChars - 3)).trimEnd()}...`;
+}
+/** Strip null/undefined/empty values and bound long text fields for token-saving compact search payloads. */
+export function compactRecord(row, textLimits = {}) {
+    const out = {};
+    for (const [k, v] of Object.entries(row)) {
+        if (v === null || v === undefined || v === "")
+            continue;
+        if (Array.isArray(v) && v.length === 0)
+            continue;
+        if (typeof v === "object" && !Array.isArray(v) && Object.keys(v).length === 0)
+            continue;
+        if (typeof v === "string" && k in textLimits) {
+            out[k] = truncateCompactText(v, textLimits[k]);
+        }
+        else {
+            out[k] = v;
+        }
+    }
+    return out;
+}
 export class Database {
     dbPath;
     conn;

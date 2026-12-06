@@ -50,7 +50,7 @@ import { assertHttpsOrLoopbackUrl, atomicWriteText, resolveSafePath } from "./se
 export const CAPABILITIES_CATALOG: Array<{ op: string; args: string }> = [
   { op: "doc.create", args: "template? | content?, path (.yaml|.yml|.md; .json/.mdc -> .yaml), vars?, overwrite?" },
   { op: "yaml.patch", args: "path (.yaml|.yml; .json/.mdc/.md -> .yaml), changes[{action,key,value?,unique?}], validate_schema?" },
-  { op: "md.section", args: "path (.md keeps Markdown; .yaml/.yml patches YAML section), section, content, mode?, level?" },
+  { op: "md.section", args: "path (.md keeps Markdown; .yaml/.yml patches YAML section), section, content? | (template, vars?), mode?, level?" },
   { op: "json.patch", args: "path (.json -> auto-converted to .yaml), changes[{action,key,value?,unique?}], validate_schema?" },
   {
     op: "memory.upsert",
@@ -382,6 +382,16 @@ async function runOp(
       const { verdict, blocked } = guardFilePolicy(targetPath, prefs, "md.section");
       if (blocked) return blocked;
 
+      const tplName = typeof item.template === "string" ? item.template.trim() : "";
+      const sectionContent = tplName
+        ? ctx.templates.renderContent({
+            template: tplName,
+            vars: (item.vars as Record<string, unknown>) ?? {},
+            format: verdict.outputFormat,
+            extraDirs: extraTemplateDirs,
+          })
+        : String(item.content ?? "");
+
       const res =
         verdict.outputFormat === "yaml"
           ? patchYamlFromMarkdownSection({
@@ -389,7 +399,7 @@ async function runOp(
               yamlPath: verdict.outputPath!,
               legacySourcePath: verdict.convertedFrom ?? null,
               section: String(item.section ?? ""),
-              content: String(item.content ?? ""),
+              content: sectionContent,
               mode: String(item.mode ?? "upsert"),
               createIfMissing: item.create_if_missing !== false,
               dryRun,
@@ -398,12 +408,15 @@ async function runOp(
               workspaceRoot: wsRoot!,
               path: verdict.outputPath!,
               section: String(item.section ?? ""),
-              content: String(item.content ?? ""),
+              content: sectionContent,
               mode: String(item.mode ?? "upsert"),
               level: typeof item.level === "number" ? item.level : undefined,
               createIfMissing: item.create_if_missing !== false,
               dryRun,
             });
+      if (tplName) {
+        res.template = tplName;
+      }
       if (verdict.convertedFrom && !res.converted_from) {
         res.converted_from = verdict.convertedFrom;
         res.conversion = verdict.conversion;
@@ -943,6 +956,42 @@ function runReindexOp(
   };
 }
 
+/** Trim trailing `global_rules` and `hits` when serialized search payload exceeds `maxChars`. */
+export function enforceSearchBudget(
+  payload: Record<string, unknown>,
+  maxChars: number
+): Record<string, unknown> {
+  if (JSON.stringify(payload).length <= maxChars) return payload;
+
+  const out: Record<string, unknown> = { ...payload };
+  const rules = Array.isArray(out.global_rules) ? [...(out.global_rules as unknown[])] : null;
+  const hits = Array.isArray(out.hits) ? [...(out.hits as unknown[])] : null;
+  let omitted = 0;
+
+  while (JSON.stringify({ ...out, ...(rules ? { global_rules: rules } : {}), ...(hits ? { hits } : {}) }).length > maxChars) {
+    if (rules && rules.length > 1) {
+      rules.pop();
+      omitted += 1;
+    } else if (hits && hits.length > 1) {
+      hits.pop();
+      omitted += 1;
+    } else {
+      break;
+    }
+  }
+
+  if (rules) out.global_rules = rules;
+  if (hits) {
+    out.hits = hits;
+    if ("total" in out) out.total = hits.length;
+  }
+  if (omitted > 0) {
+    out.budget_truncated = true;
+    out.omitted_count = omitted;
+  }
+  return out;
+}
+
 export function createMcpServer(ctx: MCP2Context): McpServer {
   const server = new McpServer(
     {
@@ -957,12 +1006,10 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
         prompts: {},
       },
       instructions:
-        "Use `search` before debugging errors, scanning configs, or authoring docs from scratch. " +
-        "Before building UI, query `memory://design-system` or `search(target=\"design_system\", detail_level=\"full\")` " +
-        "(or sync from Figma via `design_system.sync_mcp` / Agente Puente `get_variable_defs` + `get_design_context` -> `design_system.upsert`). " +
-        "Use `execute` (batch `ops[]`) for files (`doc.create`, `md.section`, `yaml.patch`, `json.patch`): " +
-        "`mcp2-core` only writes `.yaml`/`.yml` and `.md` on disk (`.json`/`.mdc` inputs convert to `.yaml`). " +
-        "Pass `workspace_root` if your client does not expose MCP roots.",
+        "Query `search` (compact by default) before reading files or debugging. " +
+        "Before UI work, check `memory://design-system` or `search(target=\"design_system\", detail_level=\"full\")` " +
+        "(sync Figma via `design_system.sync_mcp` or `get_variable_defs`+`get_design_context`->`design_system.upsert`). " +
+        "Use `execute` (`ops[]`) for `.yaml`/`.yml`/`.md` writes (`.json`/`.mdc`->`.yaml`). Pass `workspace_root` if no MCP roots.",
     }
   );
 
@@ -1070,8 +1117,7 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
     {
       title: "Search Memory & Knowledge",
       description:
-        "Compact RAG query across project memory, cross-project code knowledge, " +
-        "global rules, team design system (`design_system`), templates, projects, or capabilities.",
+        "Compact FTS5/vector RAG query across memory, code_knowledge, rules, design_system, templates, projects, policy, schema, or capabilities.",
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
@@ -1106,6 +1152,7 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
         detail_level: z.enum(["compact", "full"]).default("compact"),
         include_links: z.boolean().default(false),
         limit: z.number().int().min(1).max(30).default(5),
+        max_chars: z.number().int().min(300).max(50000).optional(),
       }),
     },
     async (args) => {
@@ -1164,10 +1211,28 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
             );
           }
         }
+        const capped = items.slice(0, Math.max(1, Math.min(args.limit, ctx.settings.maxSearchLimit)));
+        const formattedTemplates =
+          args.detail_level === "full"
+            ? capped
+            : capped.map((t) => {
+                const req = Array.isArray(t.required) ? (t.required as string[]) : [];
+                const opt = Array.isArray(t.optional) ? (t.optional as string[]) : [];
+                return {
+                  template: t.template,
+                  ext: t.ext ?? ".md",
+                  ...(req.length > 0 ? { required: req } : {}),
+                  ...(opt.length > 0 && (q || t.source === "workspace")
+                    ? { vars: opt.slice(0, 12) }
+                    : {}),
+                  ...(t.allowed_by_policy === false ? { allowed_by_policy: false } : {}),
+                  ...(t.recommended_for_harness ? { recommended_for_harness: true } : {}),
+                };
+              });
         payload = {
-          templates: items.slice(0, Math.max(1, Math.min(args.limit, ctx.settings.maxSearchLimit))),
+          templates: formattedTemplates,
           total_available: items.length,
-          ...(activePolicy ? { file_policy: activePolicy } : {}),
+          ...(activePolicy && args.detail_level === "full" ? { file_policy: activePolicy } : {}),
         };
       } else if (args.target === "policy") {
         const harnessForRules = activePolicy?.harness_profile ?? (args.framework ?? null);
@@ -1302,8 +1367,15 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
           "No project folder open (no MCP roots / non-project cwd). Pass `workspace_root` or `project_id` to target a project.";
       }
 
+      const effectiveBudget =
+        args.max_chars ?? (args.detail_level === "compact" ? 4500 : undefined);
+      const boundedPayload =
+        effectiveBudget !== undefined
+          ? enforceSearchBudget(payload, effectiveBudget)
+          : payload;
+
       return {
-        content: [{ type: "text", text: JSON.stringify(payload) }],
+        content: [{ type: "text", text: JSON.stringify(boundedPayload) }],
       };
     }
   );
@@ -1313,9 +1385,7 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
     {
       title: "Execute Batch Operations",
       description:
-        "Execute batched operations (`doc.create`, `md.section`, `yaml.patch`, `json.patch` writing only `.yaml`/`.yml` and `.md`), " +
-        "project memory, global rules, code knowledge links, harness config, or embeddings reindex. " +
-        "Call search(target='capabilities') for full op schemas.",
+        "Batch `ops[]` for `.yaml`/`.yml`/`.md` docs (`doc.create`, `md.section`, `yaml.patch`), memory, rules, code_knowledge, links, design_system, workspace config, or embeddings. See `search(target='capabilities')`.",
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,

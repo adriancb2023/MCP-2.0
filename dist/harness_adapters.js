@@ -340,41 +340,29 @@ function upsertDelimitedBlock(opts) {
     return opts.relPath;
 }
 function rulesMarkdown(projectId, policy) {
-    const allowedExts = policy.managed_extensions.join(", ") || "(ninguna)";
-    const blockedNote = policy.blocked_extensions.length > 0
-        ? `\n- **Extensiones NO delegadas al MCP (editar directamente con el agente):** ${policy.blocked_extensions.join(", ")}.`
-        : "";
-    const allowedPathsNote = policy.allowed_paths.length > 0
-        ? `\n- **Rutas permitidas en el MCP:** ${policy.allowed_paths.map((p) => `\`${p}\``).join(", ")} (carpeta docs: \`${policy.docs_dir}\`).`
-        : `\n- **Carpeta de documentación (\`@docs/\`):** \`${policy.docs_dir}\`.`;
-    const protectedNote = policy.blocked_paths.length > 0
-        ? `\n- **Archivos protegidos (nunca modificar vía MCP):** ${policy.blocked_paths.map((p) => `\`${p}\``).join(", ")}.`
-        : "";
-    const aidlcNote = policy.harness_profile === "aidlc"
-        ? "\n- **Reglas AIDLC / Harness v2 (`factory`):** nunca edites por MCP (ni comprimas) `journal.yaml`, `audit.yaml`, `known-errors.md`, `.factory/**`, `.aidlc-orchestrator/**`, bloques `⏸️ Approval` ni preguntas `[Answer]:`; usa `doc.create` (`living-doc`, `unit-plan`, `adr`) / `md.section` en `aidlc-docs/`, refleja `known-errors` en `code_knowledge` + `global_rules` (`memory.link` `enforced_by`) y consulta `design_system` RAG en `design-pass`, `build` y `review`."
-        : "";
-    return ("## MCP 2.0 (`mcp2-core`) — Reglas YAML + Markdown, Ahorro de Tokens y Memoria\n\n" +
-        `- **Proyecto activo:** \`${projectId}\` (perfil: \`${policy.harness_profile}\`, formato: \`${policy.preferred_format ?? "yaml+md"}\`)\n` +
-        "- **Reglas globales y esquema:** consulta `mcp2-core:search` (`target=\"rules\"` o `target=\"schema\"`) " +
-        "o lee `memory://rules` y `memory://schema` al iniciar sesión.\n" +
-        "- **Antes de crear pantallas o componentes UI (Design System RAG):** consulta `memory://design-system` " +
-        "y `mcp2-core:search(target=\"design_system\", detail_level=\"full\")`. Usa los tokens, variantes y reglas `Do/Don't` devueltos " +
-        "sin inventar colores hexadecimales, tipografías ni espaciados fuera del RAG.\n" +
-        "- **Al importar o actualizar diseño desde Figma:** si hay Figma Desktop MCP (`http://127.0.0.1:3845/mcp`), ejecuta " +
-        "`design_system.sync_mcp`; si el cliente usa Figma MCP remoto (OAuth), lee `get_variable_defs` + `get_design_context` " +
-        "y guarda chunks limpios por categoría (`color`, `typography`, `spacing`, `component`, `accessibility`) vía `design_system.upsert` con `source_ref` al enlace de Figma.\n" +
-        "- **Antes de diagnosticar errores o diseñar cambios:** consulta `mcp2-core:search` " +
-        `(\`target="code_knowledge"\` o \`"memory"\`, \`project_id="${projectId}"\`).\n` +
-        `- **Para crear o editar docs y configs (${allowedExts}):** usa ` +
-        "`mcp2-core:execute` (`doc.create`, `md.section`, `yaml.patch`, `json.patch`). " +
-        "Los `.md` se guardan como `.md`, los `.yaml`/`.yml` como YAML, y los `.json`/`.mdc` (fuera de `blocked_paths`) se convierten automáticamente a `.yaml`." +
-        allowedPathsNote +
-        blockedNote +
-        protectedNote +
-        aidlcNote +
-        "\n- **Después de resolver errores o tomar decisiones:** registra `memory.upsert`, " +
-        "`knowledge.record`, `memory.link` (para enlazar causas/soluciones) o `rule.upsert` (regla general multi-proyecto) " +
-        "con tags bilingües (ES/EN).");
+    const allowedExts = policy.managed_extensions.join(",") || "none";
+    const extras = [];
+    if (policy.allowed_paths.length > 0) {
+        extras.push(`- **Rutas MCP:** ${policy.allowed_paths.map((p) => `\`${p}\``).join(", ")} (\`@docs/\`=\`${policy.docs_dir}\`).`);
+    }
+    else {
+        extras.push(`- **\`@docs/\`:** \`${policy.docs_dir}\`.`);
+    }
+    if (policy.blocked_extensions.length > 0) {
+        extras.push(`- **Edición directa (no MCP):** ${policy.blocked_extensions.join(",")}.`);
+    }
+    if (policy.blocked_paths.length > 0) {
+        extras.push(`- **Protegido (no MCP):** ${policy.blocked_paths.map((p) => `\`${p}\``).join(", ")}.`);
+    }
+    if (policy.harness_profile === "aidlc") {
+        extras.push("- **AIDLC / Harness v2 (`factory`):** no edites ni comprimas `journal.yaml`, `audit.yaml`, `known-errors.md`, `.factory/**`, `.aidlc-orchestrator/**`, gates `⏸️ Approval` ni `[Answer]:`; usa `doc.create` (`living-doc`,`unit-plan`,`adr`)/`md.section` en `aidlc-docs/`, refleja `known-errors` en `code_knowledge`+`global_rules` (`enforced_by`) y consulta `design_system` en `design-pass`/`build`/`review`.");
+    }
+    return (`## MCP 2.0 (\`mcp2-core\`) — Proyecto \`${projectId}\` (${policy.harness_profile}, ${policy.preferred_format ?? "yaml+md"})\n` +
+        "- **Inicio/contexto:** `memory://rules`, `memory://schema` y `mcp2-core:search(target=\"all\", detail_level=\"compact\")` antes de leer código o diagnosticar.\n" +
+        "- **UI / Design System RAG:** consulta `memory://design-system` y `search(target=\"design_system\", detail_level=\"full\")`; no inventes tokens/colores fuera del RAG. Figma: `design_system.sync_mcp` (Desktop) o `get_variable_defs`+`get_design_context`→`design_system.upsert` (`source_ref`).\n" +
+        `- **Docs/configs (${allowedExts}):** usa \`mcp2-core:execute\` (\`doc.create\`, \`md.section\`, \`yaml.patch\`, \`json.patch\`); solo escribe \`.yaml\`/\`.yml\`/\`.md\` (\`.json\`/\`.mdc\`→\`.yaml\`).\n` +
+        extras.join("\n") +
+        "\n- **Post-tarea:** guarda decisiones/fixes/reglas con `memory.upsert`/`supersede`, `knowledge.record`, `memory.link` y `rule.upsert` (tags ES/EN).");
 }
 function claudePreToolHookSource(projectId, dbPath, policy) {
     const dbStr = path.resolve(dbPath).replace(/\\/g, "/");

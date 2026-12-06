@@ -3,6 +3,7 @@
 import {
   Database,
   type DbRow,
+  compactRecord,
   computeHash,
   dumpJson,
   loadJsonList,
@@ -77,8 +78,9 @@ export function formatMemoryRow(
     item.supersedes_id = row.supersedes_id ?? null;
     item.hit_count = row.hit_count;
     item.updated_at = row.updated_at;
+    return item;
   }
-  return item;
+  return compactRecord(item, { summary: 240 });
 }
 
 export class MemoryStore {

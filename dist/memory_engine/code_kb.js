@@ -1,5 +1,5 @@
 /** Cross-project code knowledge base for errors, tests, lint rules, and antipatterns. */
-import { computeHash, dumpJson, loadJsonList, newId, normalizeTags, utcNow, } from "./db.js";
+import { compactRecord, computeHash, dumpJson, loadJsonList, newId, normalizeTags, utcNow, } from "./db.js";
 import { getLinksForIds } from "./links.js";
 export const KB_KINDS = [
     "error_fix",
@@ -43,8 +43,9 @@ export function formatKbRow(row, detailLevel = "compact") {
         item.good_example = row.good_example ?? null;
         item.last_reused_at = row.last_reused_at ?? null;
         item.updated_at = row.updated_at;
+        return item;
     }
-    return item;
+    return compactRecord(item, { solution: 260, root_cause: 180 });
 }
 export class CodeKnowledgeBase {
     db;

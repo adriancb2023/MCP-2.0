@@ -3,6 +3,7 @@
 import {
   Database,
   type DbRow,
+  compactRecord,
   computeHash,
   dumpJson,
   loadJsonList,
@@ -79,8 +80,9 @@ export function formatKbRow(
     item.good_example = row.good_example ?? null;
     item.last_reused_at = row.last_reused_at ?? null;
     item.updated_at = row.updated_at;
+    return item;
   }
-  return item;
+  return compactRecord(item, { solution: 260, root_cause: 180 });
 }
 
 export class CodeKnowledgeBase {
