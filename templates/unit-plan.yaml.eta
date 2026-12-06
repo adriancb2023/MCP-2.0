@@ -1,0 +1,10 @@
+<%= it.yamlDoc({
+  kind: "unit_plan",
+  unit: it.unit,
+  ...(it.run_id ? { run_id: it.run_id } : {}),
+  ...(it.wave !== undefined ? { wave: it.wave } : {}),
+  ...(it.shared_design ? { shared_design: it.shared_design } : {}),
+  files: Array.isArray(it.files) ? it.files : [],
+  tasks: Array.isArray(it.tasks) ? it.tasks : [],
+  ...(Array.isArray(it.tags) && it.tags.length ? { tags: it.tags } : {}),
+}) %>

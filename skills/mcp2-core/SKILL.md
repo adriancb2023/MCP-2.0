@@ -17,7 +17,8 @@ description: Token-saving YAML and Markdown workflow (.yaml/.yml and .md), Team 
    - Usa `detail_level="full"` o `include_links=true` para seguir `caused_by`, `solved_by`, `supersedes`, `enforced_by`.
 3. **Crea, sincroniza desde Figma, parchea y comparte el Sistema de Diseño o docs:**
    - Para el equipo de diseño/desarrollo: usa `design_system.configure`, `design_system.upsert`, `design_system.sync_mcp`, `design_system.export` (`design-system.yaml` / `.md`) y `design_system.import` (paquetes YAML, tokens Figma/W3C JSON, `.md` o HTTPS).
-   - Para archivos del proyecto: usa `doc.create`, `md.section`, `yaml.patch` o `json.patch`.
+   - Para archivos del proyecto: usa `doc.create` (`adr`, `living-doc`, `unit-plan`, etc.), `md.section`, `yaml.patch` o `json.patch`.
+   - **En repos AIDLC / Harness v2 (`aidlc-docs/`):** usa `living-doc` (`spec.md`, `product.md`, `design.md`, `architecture.md`) y `unit-plan` (`plan/<unit>.plan.md`), cubriendo `D16` con `design_system` RAG y `D6` (`known-errors`) en `code_knowledge` + `rules`. Respeta `blocked_paths` y nunca toques `.factory/**`, `journal.yaml`, `audit.yaml` ni `known-errors.md` por MCP.
 4. **Protocolo obligatorio: Sistema de Diseño (`mcp2-core` + MCP de Figma):**
    - **A. Sincronizar desde Figma Desktop MCP (preferido por ahorro de tokens):** ejecuta `execute(ops=[{"op":"design_system.sync_mcp", "figma_url":"..."}])` para conectar directo a `http://127.0.0.1:3845/mcp` (sin volcar JSON gigante al chat). Si se repite más adelante sobre la misma URL/slug, re-sincroniza sin duplicar entradas.
    - **B. Modo Agente Puente (cuando usas Figma MCP remoto `https://mcp.figma.com/mcp` con OAuth):**

@@ -60,8 +60,25 @@ export const HARNESS_FILE_PRESETS = {
         formatNotes: "Modo YAML + Markdown: Roo Code delega docs `.md` y configs `.yaml`/`.yml` al MCP.",
     }),
     aidlc: buildDocPreset("aidlc", {
-        recommendedTemplates: ["adr", "readme"],
-        formatNotes: "Modo YAML + Markdown: AIDLC guarda specs e informes en `.md` y matrices/configs estructurados en `.yaml`/`.yml`.",
+        extraBlockedPaths: [
+            ".factory/**",
+            ".aidlc-orchestrator/**",
+            "aidlc-docs/runs/*/journal.yaml",
+            "aidlc-docs/runs/*/audit.yaml",
+            "aidlc-docs/runs/*/journal.lock",
+            "aidlc-docs/audit.md",
+            "aidlc-docs/audit.md.lock",
+            "aidlc-docs/known-errors.md",
+            ".engram/**",
+            ".codegraph/**",
+            ".caveman.json",
+            ".mcp.json",
+            ".cursor/mcp.json",
+            ".vscode/mcp.json",
+            ".github/mcp.json",
+        ],
+        recommendedTemplates: ["living-doc", "unit-plan", "adr", "readme"],
+        formatNotes: "Modo AIDLC / Harness v2: escribe docs vivos (`spec.md`, `product.md`, `design.md`, `architecture.md`, `plan/*.plan.md`) en `aidlc-docs/` vía `.md`/`.yaml`; `.factory/`, `journal.yaml`, `audit.yaml` y `known-errors.md` quedan protegidos para el CLI `factory`.",
     }),
     "apex-harness": buildDocPreset("apex-harness", {
         recommendedTemplates: ["agents", "skill", "adr", "readme"],
@@ -84,6 +101,8 @@ export function normalizeHarnessProfile(raw) {
         return "claude";
     if (norm === "roo-code")
         return "roo";
+    if (norm === "factory" || norm === "harness-v2" || norm === "aidlc-v2")
+        return "aidlc";
     return norm in HARNESS_FILE_PRESETS ? norm : norm || "generic";
 }
 export function getHarnessPreset(profile) {

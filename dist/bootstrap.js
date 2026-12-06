@@ -106,7 +106,10 @@ export function scanWorkspaceStack(workspaceRoot) {
         sourceFiles.push("README.md");
     }
     let harnessProfile = "generic";
-    if (fs.existsSync(path.join(root, ".aidlc-orchestrator")) ||
+    if (fs.existsSync(path.join(root, ".factory")) ||
+        fs.existsSync(path.join(root, "core", "config", "mcp.yaml")) ||
+        fs.existsSync(path.join(root, "core", "contracts", "state-machine.schema.yaml")) ||
+        fs.existsSync(path.join(root, ".aidlc-orchestrator")) ||
         fs.existsSync(path.join(root, ".aidlc-env")) ||
         fs.existsSync(path.join(root, "aidlc-docs"))) {
         harnessProfile = "aidlc";
@@ -137,9 +140,16 @@ export function scanWorkspaceStack(workspaceRoot) {
     else if (fs.existsSync(path.join(root, ".clinerules"))) {
         harnessProfile = "cline";
     }
-    const suggestedDocsDir = fs.existsSync(path.join(root, "aidlc-docs")) ? "aidlc-docs" : "docs";
+    const suggestedDocsDir = harnessProfile === "aidlc" || fs.existsSync(path.join(root, "aidlc-docs"))
+        ? "aidlc-docs"
+        : "docs";
     const templateDirs = [];
-    for (const relTpl of [".aidlc-orchestrator/templates", "templates"]) {
+    for (const relTpl of [
+        ".factory/templates",
+        "core/templates",
+        ".aidlc-orchestrator/templates",
+        "templates",
+    ]) {
         const absTpl = path.join(root, relTpl);
         if (fs.existsSync(absTpl) && fs.statSync(absTpl).isDirectory()) {
             templateDirs.push(absTpl);

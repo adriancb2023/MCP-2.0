@@ -111,6 +111,22 @@ export const TEMPLATE_METADATA: Record<string, TemplateMeta> = {
     required: ["entries"],
     optional: ["project_id"],
   },
+  "living-doc": {
+    file: "living-doc.yaml.eta",
+    description: "AIDLC / Harness v2 living project doc (spec, product, design, architecture)",
+    ext: ".yaml",
+    harnesses: ["aidlc"],
+    required: ["title", "sections"],
+    optional: ["kind", "last_run", "version", "sha256", "summary", "tags"],
+  },
+  "unit-plan": {
+    file: "unit-plan.yaml.eta",
+    description: "AIDLC / Harness v2 SDD unit plan (tasks, files, wave, shared_design ref)",
+    ext: ".yaml",
+    harnesses: ["aidlc"],
+    required: ["unit", "files", "tasks"],
+    optional: ["run_id", "wave", "shared_design", "tags"],
+  },
 };
 
 export class TemplateEngine {

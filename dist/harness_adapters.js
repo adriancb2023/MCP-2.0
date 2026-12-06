@@ -350,6 +350,9 @@ function rulesMarkdown(projectId, policy) {
     const protectedNote = policy.blocked_paths.length > 0
         ? `\n- **Archivos protegidos (nunca modificar vía MCP):** ${policy.blocked_paths.map((p) => `\`${p}\``).join(", ")}.`
         : "";
+    const aidlcNote = policy.harness_profile === "aidlc"
+        ? "\n- **Reglas AIDLC / Harness v2 (`factory`):** nunca edites por MCP (ni comprimas) `journal.yaml`, `audit.yaml`, `known-errors.md`, `.factory/**`, `.aidlc-orchestrator/**`, bloques `⏸️ Approval` ni preguntas `[Answer]:`; usa `doc.create` (`living-doc`, `unit-plan`, `adr`) / `md.section` en `aidlc-docs/`, refleja `known-errors` en `code_knowledge` + `global_rules` (`memory.link` `enforced_by`) y consulta `design_system` RAG en `design-pass`, `build` y `review`."
+        : "";
     return ("## MCP 2.0 (`mcp2-core`) — Reglas YAML + Markdown, Ahorro de Tokens y Memoria\n\n" +
         `- **Proyecto activo:** \`${projectId}\` (perfil: \`${policy.harness_profile}\`, formato: \`${policy.preferred_format ?? "yaml+md"}\`)\n` +
         "- **Reglas globales y esquema:** consulta `mcp2-core:search` (`target=\"rules\"` o `target=\"schema\"`) " +
@@ -368,6 +371,7 @@ function rulesMarkdown(projectId, policy) {
         allowedPathsNote +
         blockedNote +
         protectedNote +
+        aidlcNote +
         "\n- **Después de resolver errores o tomar decisiones:** registra `memory.upsert`, " +
         "`knowledge.record`, `memory.link` (para enlazar causas/soluciones) o `rule.upsert` (regla general multi-proyecto) " +
         "con tags bilingües (ES/EN).");
@@ -1041,6 +1045,17 @@ export function buildClientConfigSnippets(opts) {
             start_command: `"${nodeBin}" "${cliJs}" --transport streamable-http --host 127.0.0.1 --port 8765`,
             endpoint: httpUrl,
             health: httpUrl.replace(/\/mcp\/?$/, "/health"),
+        },
+        harness_v2_mcp_yaml: {
+            target_file: "core/config/mcp.yaml",
+            entry: {
+                "mcp2-core": {
+                    ...globalStdio,
+                    transport: "stdio",
+                    version: "0.1.0",
+                    purpose: "Docs YAML+MD (aidlc-docs), memoria FTS5, known-errors y Design System RAG",
+                },
+            },
         },
     };
 }
