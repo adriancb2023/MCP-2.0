@@ -1035,12 +1035,14 @@ function runReindexOp(
 }
 
 const STAGE_MEMORY_KINDS: Record<string, string[]> = {
-  spec: ["business_decision", "structural_decision", "convention"],
+  spec: ["business_decision", "structural_decision", "convention", "context"],
   "product-pass": ["business_decision", "structural_decision", "convention"],
   "design-pass": ["business_decision", "structural_decision", "convention"],
   "arch-pass": ["business_decision", "structural_decision", "convention"],
-  "workspace-scout": ["business_decision", "structural_decision", "convention"],
-  "requirements-analyst": ["business_decision", "structural_decision", "convention"],
+  "workspace-scout": ["business_decision", "structural_decision", "convention", "context"],
+  "requirements-analyst": ["business_decision", "structural_decision", "convention", "context"],
+  "reverse-engineer": ["context", "structural_decision", "convention"],
+  "builder-check": ["business_decision", "structural_decision", "convention", "context"],
   plan: ["context", "structural_decision"],
   build: ["context", "structural_decision"],
   "workflow-planner": ["context", "structural_decision"],
@@ -1402,6 +1404,8 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
             "arch-pass",
             "workspace-scout",
             "requirements-analyst",
+            "reverse-engineer",
+            "builder-check",
             "plan",
             "build",
             "workflow-planner",

@@ -114,6 +114,9 @@ export class AutoCapture {
       };
 
       const detailLines = [
+        formatField("approaches", v.approaches),
+        formatField("anti_goals", v.anti_goals),
+        formatField("agent_defaults", v.agent_defaults),
         formatField("functional_reqs", v.functional_reqs),
         formatField("nfrs", v.nfrs),
         formatField("premortem", v.premortem),
@@ -131,7 +134,7 @@ export class AutoCapture {
         kind: "business_decision",
         title,
         summary: summary.slice(0, 400),
-        details: detailLines.length > 0 ? detailLines.join("\n").slice(0, 1500) : null,
+        details: detailLines.length > 0 ? detailLines.join("\n").slice(0, 2000) : null,
         tags: specTags,
         sourceFiles: [opts.relPath],
         projectRoot: path.resolve(opts.workspaceRoot),

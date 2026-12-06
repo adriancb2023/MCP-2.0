@@ -978,7 +978,31 @@ test("cross-audit alignment: canonical state-machine stage aliases, outline budg
     };
     assert.equal(reqBundle.stage, "requirements-analyst");
     assert.ok(reqBundle.active_decisions.some((d) => d.kind === "business_decision"));
-    assert.equal(reqBundle.active_decisions.some((d) => d.kind === "context"), false);
+    assert.ok(reqBundle.active_decisions.some((d) => d.kind === "context"));
+
+    const revEngRes = await client.callTool({
+      name: "search",
+      arguments: { target: "stage_bundle", stage: "reverse-engineer", workspace_root: ws },
+    });
+    const revEngBundle = JSON.parse(String((revEngRes.content[0] as { text?: string }).text)) as {
+      stage: string;
+      active_decisions: Array<{ kind: string }>;
+    };
+    assert.equal(revEngBundle.stage, "reverse-engineer");
+    assert.ok(revEngBundle.active_decisions.some((d) => d.kind === "context"));
+    assert.equal(revEngBundle.active_decisions.some((d) => d.kind === "business_decision"), false);
+
+    const builderRes = await client.callTool({
+      name: "search",
+      arguments: { target: "stage_bundle", stage: "builder-check", workspace_root: ws },
+    });
+    const builderBundle = JSON.parse(String((builderRes.content[0] as { text?: string }).text)) as {
+      stage: string;
+      active_decisions: Array<{ kind: string }>;
+    };
+    assert.equal(builderBundle.stage, "builder-check");
+    assert.ok(builderBundle.active_decisions.some((d) => d.kind === "business_decision"));
+    assert.ok(builderBundle.active_decisions.some((d) => d.kind === "context"));
 
     const revRes = await client.callTool({
       name: "search",
@@ -1089,6 +1113,9 @@ test("factory-spec improvements: required rules + pitfalls fallback in stage_bun
               project_type: "greenfield",
               tier: "standard",
               last_run: "r-spec-1",
+              approaches: ["Modular monolith (selected)", "Microservices (rejected)"],
+              anti_goals: ["No custom auth cryptography"],
+              agent_defaults: ["Use PostgreSQL + Prisma"],
               functional_reqs: ["FR-1 Create invoice", "FR-2 Export PDF"],
               nfrs: ["NFR-1 p95 < 200ms"],
               premortem: ["PDF worker queue backlog"],
@@ -1121,6 +1148,7 @@ test("factory-spec improvements: required rules + pitfalls fallback in stage_bun
         kind: string;
         title: string;
         summary: string;
+        details?: string | null;
         tags?: string[];
       }>;
     };
@@ -1132,6 +1160,24 @@ test("factory-spec improvements: required rules + pitfalls fallback in stage_bun
     assert.ok(specMem?.tags?.includes("greenfield"));
     assert.ok(specMem?.tags?.includes("standard"));
     assert.ok(specMem?.tags?.includes("r-spec-1"));
+
+    // Verify details capture approaches, anti_goals & agent_defaults via detail_level="full"
+    const specFullRes = await client.callTool({
+      name: "search",
+      arguments: {
+        target: "memory",
+        query: "Invoice Portal Spec",
+        detail_level: "full",
+        workspace_root: ws,
+      },
+    });
+    const specFullPayload = JSON.parse(
+      String((specFullRes.content[0] as { text?: string }).text)
+    ) as { hits: Array<{ title: string; details?: string }> };
+    const fullSpecHit = specFullPayload.hits.find((h) => h.title === "Invoice Portal Spec");
+    assert.ok(fullSpecHit?.details?.includes("approaches:"));
+    assert.ok(fullSpecHit?.details?.includes("anti_goals:"));
+    assert.ok(fullSpecHit?.details?.includes("agent_defaults:"));
   } finally {
     await client.close();
   }
