@@ -355,7 +355,7 @@ function rulesMarkdown(projectId, policy) {
         extras.push(`- **Protegido (no MCP):** ${policy.blocked_paths.map((p) => `\`${p}\``).join(", ")}.`);
     }
     if (policy.harness_profile === "aidlc") {
-        extras.push("- **AIDLC / Harness v2 (`factory`):** no edites ni comprimas `journal.yaml`, `audit.yaml`, `known-errors.md`, `.factory/**`, `.aidlc-orchestrator/**`, gates `⏸️ Approval` ni `[Answer]:`; usa `doc.create` (`living-doc`,`unit-plan`,`adr`)/`md.section` en `aidlc-docs/`, refleja `known-errors` en `code_knowledge`+`global_rules` (`enforced_by`) y consulta `design_system` en `design-pass`/`build`/`review`.");
+        extras.push("- **AIDLC / Harness v2 (`factory`):** no edites ni comprimas `journal.yaml`, `audit.yaml`, `known-errors.md`, `.factory/**`, `.aidlc-orchestrator/**`, gates `⏸️ Approval` ni `[Answer]:`; usa `doc.create` (`spec`,`product`,`design`,`architecture`,`unit-plan`,`qa-report`,`adr`)/`md.section` en `aidlc-docs/`, refleja `known-errors` en `code_knowledge`+`global_rules` (`enforced_by`) y consulta `design_system` en `design-pass`/`build`/`review`.");
     }
     return (`## MCP 2.0 (\`mcp2-core\`) — Proyecto \`${projectId}\` (${policy.harness_profile}, ${policy.preferred_format ?? "yaml+md"})\n` +
         "- **Inicio/contexto:** `memory://rules`, `memory://schema` y `mcp2-core:search(target=\"all\", detail_level=\"compact\")` antes de leer código o diagnosticar.\n" +

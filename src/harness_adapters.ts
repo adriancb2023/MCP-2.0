@@ -495,7 +495,7 @@ function rulesMarkdown(projectId: string, policy: FilePolicy): string {
   }
   if (policy.harness_profile === "aidlc") {
     extras.push(
-      "- **AIDLC / Harness v2 (`factory`):** no edites ni comprimas `journal.yaml`, `audit.yaml`, `known-errors.md`, `.factory/**`, `.aidlc-orchestrator/**`, gates `⏸️ Approval` ni `[Answer]:`; usa `doc.create` (`living-doc`,`unit-plan`,`adr`)/`md.section` en `aidlc-docs/`, refleja `known-errors` en `code_knowledge`+`global_rules` (`enforced_by`) y consulta `design_system` en `design-pass`/`build`/`review`."
+      "- **AIDLC / Harness v2 (`factory`):** no edites ni comprimas `journal.yaml`, `audit.yaml`, `known-errors.md`, `.factory/**`, `.aidlc-orchestrator/**`, gates `⏸️ Approval` ni `[Answer]:`; usa `doc.create` (`spec`,`product`,`design`,`architecture`,`unit-plan`,`qa-report`,`adr`)/`md.section` en `aidlc-docs/`, refleja `known-errors` en `code_knowledge`+`global_rules` (`enforced_by`) y consulta `design_system` en `design-pass`/`build`/`review`."
     );
   }
 

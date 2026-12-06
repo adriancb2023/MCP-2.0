@@ -1039,10 +1039,17 @@ const STAGE_MEMORY_KINDS: Record<string, string[]> = {
   "product-pass": ["business_decision", "structural_decision", "convention"],
   "design-pass": ["business_decision", "structural_decision", "convention"],
   "arch-pass": ["business_decision", "structural_decision", "convention"],
+  "workspace-scout": ["business_decision", "structural_decision", "convention"],
+  "requirements-analyst": ["business_decision", "structural_decision", "convention"],
   plan: ["context", "structural_decision"],
   build: ["context", "structural_decision"],
+  "workflow-planner": ["context", "structural_decision"],
+  "code-generator": ["context", "structural_decision"],
+  "build-test-agent": ["context", "structural_decision"],
   review: ["structural_decision", "convention"],
+  "reviewer-pool": ["structural_decision", "convention"],
   ship: ["business_decision", "structural_decision"],
+  "ship-agent": ["business_decision", "structural_decision"],
 };
 
 const SEVERITY_RANK: Record<string, number> = {
@@ -1089,7 +1096,7 @@ function parseFrontmatterAndBody(raw: string): {
   };
 }
 
-/** Trim lower-priority arrays first when serialized search payload exceeds `maxChars`. */
+/** Trim lower-priority fields first when serialized search payload exceeds `maxChars`. */
 export function enforceSearchBudget(
   payload: Record<string, unknown>,
   maxChars: number
@@ -1097,21 +1104,114 @@ export function enforceSearchBudget(
   if (JSON.stringify(payload).length <= maxChars) return payload;
 
   const out: Record<string, unknown> = { ...payload };
-  // Trim least-critical arrays first so global_rules and pitfalls are preserved longest.
   const trimPriority = ["design_tokens", "active_decisions", "hits", "pitfalls", "global_rules"];
   const arrayKeys = trimPriority.filter((k) => Array.isArray(out[k]));
-  if (arrayKeys.length === 0) return out;
+  const hasOutlines =
+    out.outlines !== null &&
+    typeof out.outlines === "object" &&
+    !Array.isArray(out.outlines);
+
+  if (arrayKeys.length === 0 && !hasOutlines) return out;
 
   const clones: Record<string, unknown[]> = {};
   for (const k of arrayKeys) {
     clones[k] = [...(out[k] as unknown[])];
   }
-  let omitted = 0;
+  const outlinesClone: Record<
+    string,
+    { frontmatter?: unknown; sections?: Array<Record<string, unknown>> }
+  > | null = hasOutlines
+    ? Object.fromEntries(
+        Object.entries(
+          out.outlines as Record<
+            string,
+            { frontmatter?: unknown; sections?: Array<Record<string, unknown>> }
+          >
+        ).map(([k, v]) => [
+          k,
+          {
+            ...v,
+            ...(Array.isArray(v?.sections) ? { sections: [...v.sections] } : {}),
+          },
+        ])
+      )
+    : null;
 
-  while (JSON.stringify({ ...out, ...clones }).length > maxChars) {
+  let omitted = 0;
+  let outlinesTruncated = false;
+
+  const currentLength = (): number => {
+    const candidatePayload: Record<string, unknown> = { ...out, ...clones };
+    if (outlinesClone) {
+      if (Object.keys(outlinesClone).length > 0) {
+        candidatePayload.outlines = outlinesClone;
+      } else {
+        delete candidatePayload.outlines;
+      }
+    }
+    if (outlinesTruncated) {
+      candidatePayload.outlines_truncated = true;
+    }
+    if (omitted > 0) {
+      candidatePayload.budget_truncated = true;
+      candidatePayload.omitted_count = omitted;
+    }
+    return JSON.stringify(candidatePayload).length;
+  };
+
+  const pruneOutlinesOnce = (): boolean => {
+    if (!outlinesClone) return false;
+    const keys = Object.keys(outlinesClone);
+    if (keys.length === 0) return false;
+
+    // 1. Compact deep sections (level > 2) from the last document backward
+    for (let i = keys.length - 1; i >= 0; i--) {
+      const doc = outlinesClone[keys[i]!]!;
+      if (Array.isArray(doc.sections) && doc.sections.some((s) => Number(s.level ?? 1) > 2)) {
+        const before = doc.sections.length;
+        doc.sections = doc.sections.filter((s) => Number(s.level ?? 1) <= 2);
+        omitted += Math.max(1, before - doc.sections.length);
+        outlinesTruncated = true;
+        return true;
+      }
+    }
+
+    // 2. Pop trailing sections from the last document that still has sections
+    for (let i = keys.length - 1; i >= 0; i--) {
+      const doc = outlinesClone[keys[i]!]!;
+      if (Array.isArray(doc.sections) && doc.sections.length > 0) {
+        doc.sections.pop();
+        omitted += 1;
+        outlinesTruncated = true;
+        return true;
+      }
+    }
+
+    // 3. Drop the last outline entry entirely
+    const lastKey = keys[keys.length - 1]!;
+    delete outlinesClone[lastKey];
+    omitted += 1;
+    outlinesTruncated = true;
+    return true;
+  };
+
+  while (currentLength() > maxChars) {
+    // Trim design_tokens first, then prune outlines before touching pitfalls/global_rules.
+    const preOutlineKey = ["design_tokens"].find((k) => (clones[k]?.length ?? 0) > 1);
+    if (preOutlineKey) {
+      clones[preOutlineKey]!.pop();
+      omitted += 1;
+      continue;
+    }
+
+    if (outlinesClone && Object.keys(outlinesClone).length > 0 && pruneOutlinesOnce()) {
+      continue;
+    }
+
     let candidate = arrayKeys.find((k) => clones[k]!.length > 1);
     if (!candidate) {
-      candidate = arrayKeys.find((k) => clones[k]!.length > 0);
+      const droppableToZero = new Set(["design_tokens", "active_decisions"]);
+      candidate = arrayKeys.find((k) => droppableToZero.has(k) && clones[k]!.length > 0);
     }
     if (!candidate) break;
     clones[candidate]!.pop();
@@ -1121,8 +1221,18 @@ export function enforceSearchBudget(
   for (const k of arrayKeys) {
     out[k] = clones[k];
   }
+  if (outlinesClone) {
+    if (Object.keys(outlinesClone).length > 0) {
+      out.outlines = outlinesClone;
+    } else {
+      delete out.outlines;
+    }
+  }
   if (Array.isArray(out.hits) && "total" in out) {
     out.total = (out.hits as unknown[]).length;
+  }
+  if (outlinesTruncated) {
+    out.outlines_truncated = true;
   }
   if (omitted > 0) {
     out.budget_truncated = true;
@@ -1290,10 +1400,17 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
             "product-pass",
             "design-pass",
             "arch-pass",
+            "workspace-scout",
+            "requirements-analyst",
             "plan",
             "build",
+            "workflow-planner",
+            "code-generator",
+            "build-test-agent",
             "review",
+            "reviewer-pool",
             "ship",
+            "ship-agent",
           ])
           .optional(),
         unit: optionalString(),

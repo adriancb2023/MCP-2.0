@@ -34,6 +34,6 @@ export interface MCP2Context {
     }>;
 }
 export declare function createContext(overrides?: SettingsOverrides): Promise<MCP2Context>;
-/** Trim lower-priority arrays first when serialized search payload exceeds `maxChars`. */
+/** Trim lower-priority fields first when serialized search payload exceeds `maxChars`. */
 export declare function enforceSearchBudget(payload: Record<string, unknown>, maxChars: number): Record<string, unknown>;
 export declare function createMcpServer(ctx: MCP2Context): McpServer;

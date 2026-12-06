@@ -18,7 +18,7 @@ import {
   normalizeHarnessProfile,
   resolveDocWritePolicy,
 } from "../src/file_policy.js";
-import { buildClientConfigSnippets } from "../src/harness_adapters.js";
+import { applyHarnessConfigs, buildClientConfigSnippets } from "../src/harness_adapters.js";
 import { Database } from "../src/memory_engine/db.js";
 import { MemoryStore } from "../src/memory_engine/memory_store.js";
 import { createContext, enforceSearchBudget } from "../src/server.js";
@@ -846,6 +846,145 @@ test("v0.3.1 optimizations: auto-config .factory/config/mcp.yaml without onboard
       assert.notEqual(v, null);
       if (Array.isArray(v)) assert.ok(v.length > 0);
     }
+  } finally {
+    await client.close();
+  }
+});
+
+test("cross-audit alignment: canonical state-machine stage aliases, outline budget pruning, approval blocks & harness template names", async () => {
+  // 1. FilePolicy blocks approval.*.yaml while allowing questions/*.md
+  const aidlcPreset = getHarnessPreset("aidlc");
+  const aidlcPolicy = extractFilePolicy({
+    harness_profile: "aidlc",
+    docs_dir: "aidlc-docs",
+    managed_extensions: aidlcPreset.managed_extensions,
+    blocked_extensions: aidlcPreset.blocked_extensions,
+    allowed_paths: aidlcPreset.allowed_paths,
+    blocked_paths: aidlcPreset.blocked_paths,
+    preferred_format: aidlcPreset.preferred_format,
+  });
+  const approvalVerdict = resolveDocWritePolicy(
+    "aidlc-docs/runs/r-1/approval.spec.yaml",
+    aidlcPolicy
+  );
+  assert.equal(approvalVerdict.allowed, false);
+  assert.equal(approvalVerdict.rule, "blocked_paths");
+
+  const nestedApprovalVerdict = resolveDocWritePolicy(
+    "custom/sub/approval.design.yaml",
+    aidlcPolicy
+  );
+  assert.equal(nestedApprovalVerdict.allowed, false);
+
+  const questionsVerdict = resolveDocWritePolicy(
+    "aidlc-docs/runs/r-1/questions/spec.md",
+    aidlcPolicy
+  );
+  assert.equal(questionsVerdict.allowed, true);
+
+  // 2. rulesMarkdown mentions real harness-v2-factory template names
+  const rulesWs = makeTempDir("mcp2-rules-ws-");
+  applyHarnessConfigs({
+    workspaceRoot: rulesWs,
+    projectId: "hv2-test",
+    dbPath: path.join(rulesWs, "test.db"),
+    harness: "claude",
+    filePolicy: aidlcPolicy,
+    serverPackageRoot: process.cwd(),
+  });
+  const claudeMd = fs.readFileSync(path.join(rulesWs, "CLAUDE.md"), "utf8");
+  for (const tpl of ["spec", "product", "design", "architecture", "unit-plan", "qa-report", "adr"]) {
+    assert.ok(claudeMd.includes(tpl), `rulesMarkdown should mention ${tpl}`);
+  }
+
+  // 3. enforceSearchBudget prunes outlines before pitfalls and global_rules
+  const heavyOutlinesPayload = {
+    global_rules: [{ rule_key: "r-critical", title: "Critical Rule" }],
+    pitfalls: [{ id: "ck_1", title: "Critical Pitfall", severity: "critical" }],
+    outlines: {
+      "aidlc-docs/a.md": {
+        frontmatter: { status: "Accepted" },
+        sections: [
+          { level: 1, title: "A", line: 1, end_line: 2 },
+          { level: 2, title: "Overview", line: 3, end_line: 10 },
+          { level: 3, title: "Deep Detail 1", line: 11, end_line: 20 },
+        ],
+      },
+      "aidlc-docs/b.md": {
+        frontmatter: { status: "Draft" },
+        sections: Array.from({ length: 12 }, (_, idx) => ({
+          level: idx % 2 === 0 ? 2 : 3,
+          title: `Section ${idx + 1} with long descriptive title for budget`,
+          line: idx * 10 + 1,
+          end_line: idx * 10 + 9,
+        })),
+      },
+    },
+  };
+  const budgeted = enforceSearchBudget(heavyOutlinesPayload, 420) as {
+    global_rules: unknown[];
+    pitfalls: unknown[];
+    outlines_truncated?: boolean;
+    budget_truncated?: boolean;
+  };
+  assert.ok(JSON.stringify(budgeted).length <= 420);
+  assert.equal(budgeted.outlines_truncated, true);
+  assert.equal(budgeted.budget_truncated, true);
+  assert.equal(budgeted.global_rules.length, 1);
+  assert.equal(budgeted.pitfalls.length, 1);
+
+  // 4. E2E stdio: canonical state-machine stage names in search(target="stage_bundle")
+  const ws = makeTempDir("mcp2-cross-ws-");
+  const dataDir = makeTempDir("mcp2-cross-data-");
+  const dbPath = path.join(dataDir, "memory.db");
+  fs.mkdirSync(path.join(ws, ".factory", "config"), { recursive: true });
+  fs.writeFileSync(path.join(ws, ".factory", "config", "mcp.yaml"), "profiles: {}\n", "utf8");
+
+  const settings = loadSettings({ dbPath });
+  const cliJs = path.join(settings.packageRoot, "dist", "cli.js");
+  const client = new Client({ name: "hv2-cross-e2e", version: "0.3.1" });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [cliJs, "--transport", "stdio", "--db", dbPath, "--workspace", ws],
+  });
+  await client.connect(transport);
+  try {
+    await client.callTool({
+      name: "execute",
+      arguments: {
+        workspace_root: ws,
+        response_mode: "ack",
+        ops: [
+          { op: "memory.upsert", kind: "business_decision", title: "Biz", summary: "B2B SaaS" },
+          { op: "memory.upsert", kind: "context", title: "Ctx", summary: "Unit auth" },
+          { op: "memory.upsert", kind: "convention", title: "Conv", summary: "Strict lint" },
+        ],
+      },
+    });
+
+    const reqRes = await client.callTool({
+      name: "search",
+      arguments: { target: "stage_bundle", stage: "requirements-analyst", workspace_root: ws },
+    });
+    const reqBundle = JSON.parse(String((reqRes.content[0] as { text?: string }).text)) as {
+      stage: string;
+      active_decisions: Array<{ kind: string }>;
+    };
+    assert.equal(reqBundle.stage, "requirements-analyst");
+    assert.ok(reqBundle.active_decisions.some((d) => d.kind === "business_decision"));
+    assert.equal(reqBundle.active_decisions.some((d) => d.kind === "context"), false);
+
+    const revRes = await client.callTool({
+      name: "search",
+      arguments: { target: "stage_bundle", stage: "reviewer-pool", workspace_root: ws },
+    });
+    const revBundle = JSON.parse(String((revRes.content[0] as { text?: string }).text)) as {
+      stage: string;
+      active_decisions: Array<{ kind: string }>;
+    };
+    assert.equal(revBundle.stage, "reviewer-pool");
+    assert.ok(revBundle.active_decisions.some((d) => d.kind === "convention"));
+    assert.equal(revBundle.active_decisions.some((d) => d.kind === "business_decision"), false);
   } finally {
     await client.close();
   }

@@ -104,6 +104,8 @@ export const HARNESS_FILE_PRESETS: Record<string, HarnessFilePreset> = {
       "aidlc-docs/runs/*/journal.yaml",
       "aidlc-docs/runs/*/audit.yaml",
       "aidlc-docs/runs/*/journal.lock",
+      "aidlc-docs/runs/*/approval.*.yaml",
+      "**/*approval.*.yaml",
       "aidlc-docs/audit.md",
       "aidlc-docs/audit.md.lock",
       "aidlc-docs/known-errors.md",
