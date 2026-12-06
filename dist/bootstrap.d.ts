@@ -15,11 +15,13 @@ export interface WorkspaceScan {
 }
 export declare function scanWorkspaceStack(workspaceRoot: string): WorkspaceScan;
 export declare function buildOnboardingPrompt(prefs: Record<string, unknown>): Record<string, unknown> | null;
-export declare function ensureProjectBootstrapped(db: Database, memory: MemoryStore, workspaceRoot: string, projectId?: string | null): {
+export type WorkspaceScanResult = ReturnType<typeof scanWorkspaceStack>;
+export declare function ensureProjectBootstrapped(db: Database, memory: MemoryStore, workspaceRoot: string, projectId?: string | null, precomputedScan?: WorkspaceScanResult | null): {
     projectId: string;
     seededEntries: string[];
     prefs: Record<string, unknown>;
     onboarding: Record<string, unknown> | null;
+    scan: WorkspaceScanResult;
 };
 export declare function bootstrapWorkspace(opts: {
     db: Database;

@@ -101,7 +101,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
           JSON.stringify({
             status: "ok",
             server: "mcp2-core",
-            version: "0.3.0",
+            version: "0.3.1",
             transport: "streamable-http",
             auth_required: Boolean(bearerToken),
           })

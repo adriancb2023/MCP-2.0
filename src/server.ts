@@ -15,6 +15,7 @@ import {
   bootstrapWorkspace,
   ensureProjectBootstrapped,
   scanWorkspaceStack,
+  type WorkspaceScanResult,
 } from "./bootstrap.js";
 import {
   deriveProjectId,
@@ -152,6 +153,36 @@ export interface MCP2Context {
   autoCapture: AutoCapture;
   searchEngine: HybridSearchEngine;
   skillsCatalog: SkillCatalog | null;
+  scanCache: Map<string, { scan: WorkspaceScanResult; expiresAt: number }>;
+}
+
+const SCAN_CACHE_TTL_MS = 8_000;
+
+function getCachedScan(ctx: MCP2Context, workspaceRoot: string): WorkspaceScanResult {
+  const key = path.resolve(workspaceRoot).toLowerCase();
+  const now = Date.now();
+  const cached = ctx.scanCache.get(key);
+  if (cached && cached.expiresAt > now) {
+    return cached.scan;
+  }
+  const scan = scanWorkspaceStack(workspaceRoot);
+  ctx.scanCache.set(key, { scan, expiresAt: now + SCAN_CACHE_TTL_MS });
+  return scan;
+}
+
+function invalidateScanCache(ctx: MCP2Context, workspaceRoot: string | null): void {
+  if (!workspaceRoot) return;
+  ctx.scanCache.delete(path.resolve(workspaceRoot).toLowerCase());
+}
+
+function compactOpResult(res: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(res)) {
+    if (v === null || v === undefined) continue;
+    if (Array.isArray(v) && v.length === 0) continue;
+    out[k] = v;
+  }
+  return out;
 }
 
 export async function createContext(overrides: SettingsOverrides = {}): Promise<MCP2Context> {
@@ -195,6 +226,7 @@ export async function createContext(overrides: SettingsOverrides = {}): Promise<
     autoCapture,
     searchEngine,
     skillsCatalog,
+    scanCache: new Map(),
   };
 }
 
@@ -1057,7 +1089,7 @@ function parseFrontmatterAndBody(raw: string): {
   };
 }
 
-/** Trim trailing arrays when serialized search payload exceeds `maxChars`. */
+/** Trim lower-priority arrays first when serialized search payload exceeds `maxChars`. */
 export function enforceSearchBudget(
   payload: Record<string, unknown>,
   maxChars: number
@@ -1065,9 +1097,9 @@ export function enforceSearchBudget(
   if (JSON.stringify(payload).length <= maxChars) return payload;
 
   const out: Record<string, unknown> = { ...payload };
-  const arrayKeys = ["global_rules", "hits", "design_tokens", "pitfalls", "active_decisions"].filter(
-    (k) => Array.isArray(out[k])
-  );
+  // Trim least-critical arrays first so global_rules and pitfalls are preserved longest.
+  const trimPriority = ["design_tokens", "active_decisions", "hits", "pitfalls", "global_rules"];
+  const arrayKeys = trimPriority.filter((k) => Array.isArray(out[k]));
   if (arrayKeys.length === 0) return out;
 
   const clones: Record<string, unknown[]> = {};
@@ -1077,14 +1109,9 @@ export function enforceSearchBudget(
   let omitted = 0;
 
   while (JSON.stringify({ ...out, ...clones }).length > maxChars) {
-    // First trim arrays with > 1 item (longest first); then allow trimming down to 0 if still over budget.
-    let candidate = arrayKeys
-      .filter((k) => clones[k]!.length > 1)
-      .sort((a, b) => clones[b]!.length - clones[a]!.length)[0];
+    let candidate = arrayKeys.find((k) => clones[k]!.length > 1);
     if (!candidate) {
-      candidate = arrayKeys
-        .filter((k) => clones[k]!.length > 0)
-        .sort((a, b) => clones[b]!.length - clones[a]!.length)[0];
+      candidate = arrayKeys.find((k) => clones[k]!.length > 0);
     }
     if (!candidate) break;
     clones[candidate]!.pop();
@@ -1109,7 +1136,7 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
     {
       name: "mcp2-core",
       title: "MCP 2.0 Core (Token-Saver Docs & Memory)",
-      version: "0.3.0",
+      version: "0.3.1",
     },
     {
       capabilities: {
@@ -1273,6 +1300,7 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
         ui: z.boolean().optional(),
         path: optionalString(),
         section: optionalString(),
+        outline_paths: optionalStringArray(),
         kinds: optionalStringArray(),
         language: optionalString(),
         framework: optionalString(),
@@ -1294,15 +1322,16 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
         projectIdHint: args.project_id ?? null,
       });
 
+      const scan = wsRes.workspaceRoot ? getCachedScan(ctx, wsRes.workspaceRoot) : null;
       const boot = wsRes.workspaceRoot
         ? ensureProjectBootstrapped(
             ctx.db,
             ctx.memory,
             wsRes.workspaceRoot,
-            args.project_id ?? null
+            args.project_id ?? null,
+            scan
           )
         : null;
-      const scan = wsRes.workspaceRoot ? scanWorkspaceStack(wsRes.workspaceRoot) : null;
 
       let payload: Record<string, unknown>;
       const activePolicy = boot?.prefs ? extractFilePolicy(boot.prefs) : null;
@@ -1611,6 +1640,33 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
           designTokens = Array.isArray(dsRes.hits) ? dsRes.hits : [];
         }
 
+        let outlines: Record<string, { frontmatter: Record<string, unknown> | null; sections: Array<{ level: number; title: string; line: number; end_line: number }> }> | undefined;
+        if (wsRes.workspaceRoot && Array.isArray(args.outline_paths) && args.outline_paths.length > 0) {
+          const docsDir = String(boot?.prefs.docs_dir ?? "docs");
+          outlines = {};
+          for (const rawP of args.outline_paths.slice(0, 3)) {
+            const cleanP = String(rawP ?? "").trim();
+            if (!cleanP) continue;
+            try {
+              const relP = resolveDocPath(cleanP, docsDir);
+              const absP = resolveSafePath(wsRes.workspaceRoot, relP);
+              if (!fs.existsSync(absP)) continue;
+              const rawDoc = fs.readFileSync(absP, "utf8");
+              const { frontmatter, bodyStartLineIdx, bodyLines } = parseFrontmatterAndBody(rawDoc);
+              const parsedSecs = parseMarkdownSections(bodyLines).map((s) => ({
+                level: s.level,
+                title: s.title,
+                line: s.headingLine + bodyStartLineIdx + 1,
+                end_line: s.endLine + bodyStartLineIdx,
+              }));
+              outlines[relP] = { frontmatter, sections: parsedSecs };
+            } catch {
+              // Skip invalid or out-of-sandbox outline_paths safely without failing stage_bundle
+            }
+          }
+          if (Object.keys(outlines).length === 0) outlines = undefined;
+        }
+
         payload = {
           project_id: effectivePid,
           stage,
@@ -1619,6 +1675,7 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
           active_decisions: activeDecisions,
           pitfalls,
           design_tokens: designTokens,
+          ...(outlines ? { outlines } : {}),
         };
       } else {
         const effectiveSearchPid =
@@ -1747,14 +1804,14 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
       const wsRoot = wsRes.workspaceRoot;
       const dryRun = Boolean(args.dry_run);
 
+      const scan = wsRoot ? getCachedScan(ctx, wsRoot) : null;
       const boot = wsRoot
-        ? ensureProjectBootstrapped(ctx.db, ctx.memory, wsRoot, firstProjectHint)
+        ? ensureProjectBootstrapped(ctx.db, ctx.memory, wsRoot, firstProjectHint, scan)
         : null;
       const projectId = boot?.projectId ?? firstProjectHint ?? null;
       const seededEntries = boot?.seededEntries ?? [];
       let prefs: Record<string, unknown> = boot?.prefs ?? {};
       const onboarding = boot?.onboarding ?? null;
-      const scan = wsRoot ? scanWorkspaceStack(wsRoot) : null;
 
       const results: Array<Record<string, unknown>> = [];
       let shouldSyncHarness = false;
@@ -1774,13 +1831,17 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
         if (["memory.upsert", "memory.supersede", "knowledge.record"].includes(opName)) {
           shouldSyncHarness = true;
         }
+        if (opName === "doc.create" && !dryRun) {
+          invalidateScanCache(ctx, wsRoot);
+        }
         if (opName === "workspace.configure" && !dryRun) {
+          invalidateScanCache(ctx, wsRoot);
           configuredInBatch = true;
           if (res.prefs && typeof res.prefs === "object") {
             prefs = res.prefs as Record<string, unknown>;
           }
         }
-        results.push(res);
+        results.push(compactOpResult(res));
       }
 
       if (shouldSyncHarness && ctx.settings.autoSyncHarnessDocs && !dryRun && wsRoot && projectId) {

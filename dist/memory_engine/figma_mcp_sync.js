@@ -402,7 +402,7 @@ export async function syncDesignSystemFromMcp(store, opts = {}) {
     }
     const client = new Client({
         name: "mcp2-core-figma-sync",
-        version: "0.3.0",
+        version: "0.3.1",
     });
     const transport = new StreamableHTTPClientTransport(endpointUrl, {
         ...(Object.keys(headers).length > 0 ? { requestInit: { headers } } : {}),

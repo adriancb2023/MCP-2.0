@@ -188,7 +188,7 @@ export function buildOnboardingPrompt(prefs) {
             `Guarda vía execute(ops=[{"op":"workspace.configure","sync_rules":true,...}]).`,
     };
 }
-export function ensureProjectBootstrapped(db, memory, workspaceRoot, projectId) {
+export function ensureProjectBootstrapped(db, memory, workspaceRoot, projectId, precomputedScan) {
     const root = path.resolve(workspaceRoot);
     let resolvedId = projectId ?? null;
     let existing;
@@ -205,27 +205,49 @@ export function ensureProjectBootstrapped(db, memory, workspaceRoot, projectId) 
             existing = db.conn.prepare("SELECT id FROM projects WHERE id = ?").get(resolvedId);
         }
     }
-    const scan = scanWorkspaceStack(root);
+    const scan = precomputedScan ?? scanWorkspaceStack(root);
     const preset = getHarnessPreset(scan.harness_profile);
+    const hasFactoryConfig = scan.harness_profile === "aidlc" &&
+        (fs.existsSync(path.join(root, ".factory", "config", "mcp.yaml")) ||
+            fs.existsSync(path.join(root, "core", "config", "mcp.yaml")));
     if (existing && resolvedId) {
-        const existingPrefs = db.getWorkspacePrefs(existing.id) ??
-            db.upsertWorkspacePrefs({
+        let existingPrefs = db.getWorkspacePrefs(existing.id);
+        if (!existingPrefs) {
+            existingPrefs = db.upsertWorkspacePrefs({
                 projectId: existing.id,
                 workspaceRoot: root,
                 harnessProfile: scan.harness_profile,
-                docsDir: scan.suggested_docs_dir,
+                docsDir: hasFactoryConfig ? "aidlc-docs" : scan.suggested_docs_dir,
                 managedExtensions: preset.managed_extensions,
                 blockedExtensions: preset.blocked_extensions,
                 allowedPaths: preset.allowed_paths,
                 blockedPaths: preset.blocked_paths,
                 preferredFormat: preset.preferred_format,
-                configured: false,
+                autoCapture: true,
+                configured: hasFactoryConfig,
             });
+        }
+        else if (hasFactoryConfig && !existingPrefs.configured) {
+            existingPrefs = db.upsertWorkspacePrefs({
+                projectId: existing.id,
+                workspaceRoot: root,
+                harnessProfile: "aidlc",
+                docsDir: "aidlc-docs",
+                managedExtensions: preset.managed_extensions,
+                blockedExtensions: preset.blocked_extensions,
+                allowedPaths: preset.allowed_paths,
+                blockedPaths: preset.blocked_paths,
+                preferredFormat: preset.preferred_format,
+                autoCapture: true,
+                configured: true,
+            });
+        }
         return {
             projectId: existing.id,
             seededEntries: [],
             prefs: existingPrefs,
             onboarding: buildOnboardingPrompt(existingPrefs),
+            scan,
         };
     }
     const finalId = resolvedId ?? deriveProjectId(root);
@@ -263,19 +285,21 @@ export function ensureProjectBootstrapped(db, memory, workspaceRoot, projectId) 
         projectId: finalId,
         workspaceRoot: root,
         harnessProfile: scan.harness_profile,
-        docsDir: scan.suggested_docs_dir,
+        docsDir: hasFactoryConfig ? "aidlc-docs" : scan.suggested_docs_dir,
         managedExtensions: preset.managed_extensions,
         blockedExtensions: preset.blocked_extensions,
         allowedPaths: preset.allowed_paths,
         blockedPaths: preset.blocked_paths,
         preferredFormat: preset.preferred_format,
-        configured: false,
+        autoCapture: true,
+        configured: hasFactoryConfig,
     });
     return {
         projectId: finalId,
         seededEntries,
         prefs,
         onboarding: buildOnboardingPrompt(prefs),
+        scan,
     };
 }
 export function bootstrapWorkspace(opts) {

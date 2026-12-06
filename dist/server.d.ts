@@ -1,6 +1,7 @@
 /** MCP 2.0 server factory (`mcp2-core`) using @modelcontextprotocol/server v2 + Skills. */
 import { McpServer } from "@modelcontextprotocol/server";
 import type { SkillCatalog } from "@modelcontextprotocol/server/ext/skills";
+import { type WorkspaceScanResult } from "./bootstrap.js";
 import { type Settings, type SettingsOverrides } from "./config.js";
 import { TemplateEngine } from "./docs_engine/templates.js";
 import { AutoCapture } from "./memory_engine/auto_capture.js";
@@ -27,8 +28,12 @@ export interface MCP2Context {
     autoCapture: AutoCapture;
     searchEngine: HybridSearchEngine;
     skillsCatalog: SkillCatalog | null;
+    scanCache: Map<string, {
+        scan: WorkspaceScanResult;
+        expiresAt: number;
+    }>;
 }
 export declare function createContext(overrides?: SettingsOverrides): Promise<MCP2Context>;
-/** Trim trailing arrays when serialized search payload exceeds `maxChars`. */
+/** Trim lower-priority arrays first when serialized search payload exceeds `maxChars`. */
 export declare function enforceSearchBudget(payload: Record<string, unknown>, maxChars: number): Record<string, unknown>;
 export declare function createMcpServer(ctx: MCP2Context): McpServer;

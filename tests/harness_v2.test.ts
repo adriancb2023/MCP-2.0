@@ -738,7 +738,7 @@ test("v0.3.0 coordinated features: stage_bundle, doc_outline, design_system.chec
       results: Array<{ ok: boolean; violations: unknown[] }>;
     };
     assert.equal(checkOk.results[0]?.ok, true);
-    assert.equal(checkOk.results[0]?.violations.length, 0);
+    assert.equal(checkOk.results[0]?.violations?.length ?? 0, 0);
 
     // 6. Test memory://stats resource & search(target="stats")
     const statsSearchRes = await client.callTool({
@@ -774,4 +774,79 @@ test("v0.3.0 coordinated features: stage_bundle, doc_outline, design_system.chec
   };
   assert.equal(doctorOut.database_stats.ok, true);
   assert.ok((doctorOut.database_stats.token_metrics?.ops_count ?? 0) >= 1);
+});
+
+test("v0.3.1 optimizations: auto-config .factory/config/mcp.yaml without onboarding spam, outline_paths in stage_bundle, compact execute", async () => {
+  const ws = makeTempDir("mcp2-v031-ws-");
+  const dataDir = makeTempDir("mcp2-v031-data-");
+  const dbPath = path.join(dataDir, "memory.db");
+  fs.mkdirSync(path.join(ws, ".factory", "config"), { recursive: true });
+  fs.mkdirSync(path.join(ws, "aidlc-docs"), { recursive: true });
+  fs.writeFileSync(path.join(ws, ".factory", "config", "mcp.yaml"), "profiles: {}\n", "utf8");
+  fs.writeFileSync(
+    path.join(ws, "aidlc-docs", "architecture.md"),
+    "---\nstatus: Accepted\n---\n\n# Arch\n\n## API\nREST + WebSockets.\n",
+    "utf8"
+  );
+
+  const settings = loadSettings({ dbPath });
+  const cliJs = path.join(settings.packageRoot, "dist", "cli.js");
+  const client = new Client({ name: "hv2-v031-e2e", version: "0.3.0" });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [cliJs, "--transport", "stdio", "--db", dbPath, "--workspace", ws],
+  });
+  await client.connect(transport);
+  try {
+    // 1. stage_bundle with outline_paths should NOT emit onboarding when .factory/config/mcp.yaml exists
+    const bundleRes = await client.callTool({
+      name: "search",
+      arguments: {
+        target: "stage_bundle",
+        stage: "plan",
+        workspace_root: ws,
+        outline_paths: ["@docs/architecture.md", "../escape.md"],
+      },
+    });
+    const bundle = JSON.parse(String((bundleRes.content[0] as { text?: string }).text)) as {
+      harness_profile: string;
+      onboarding?: unknown;
+      outlines?: Record<
+        string,
+        { frontmatter?: { status?: string }; sections: Array<{ title: string }> }
+      >;
+    };
+    assert.equal(bundle.harness_profile, "aidlc");
+    assert.equal("onboarding" in bundle, false);
+    assert.ok(bundle.outlines?.["aidlc-docs/architecture.md"]);
+    assert.equal(bundle.outlines?.["aidlc-docs/architecture.md"]?.frontmatter?.status, "Accepted");
+    assert.ok(
+      bundle.outlines?.["aidlc-docs/architecture.md"]?.sections.some((s) => s.title === "API")
+    );
+    assert.equal(Object.keys(bundle.outlines ?? {}).length, 1);
+
+    // 2. Repeat execute(response_mode="compact") should omit onboarding, bootstrapped_entries, and null/empty fields
+    const execRes = await client.callTool({
+      name: "execute",
+      arguments: {
+        workspace_root: ws,
+        response_mode: "compact",
+        ops: [{ op: "memory.upsert", kind: "context", title: "Plan", summary: "API first." }],
+      },
+    });
+    const execPayload = JSON.parse(String((execRes.content[0] as { text?: string }).text)) as {
+      onboarding?: unknown;
+      bootstrapped_entries?: unknown;
+      results: Array<Record<string, unknown>>;
+    };
+    assert.equal("onboarding" in execPayload, false);
+    assert.equal("bootstrapped_entries" in execPayload, false);
+    const r0 = execPayload.results[0]!;
+    for (const v of Object.values(r0)) {
+      assert.notEqual(v, null);
+      if (Array.isArray(v)) assert.ok(v.length > 0);
+    }
+  } finally {
+    await client.close();
+  }
 });

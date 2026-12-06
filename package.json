@@ -1,6 +1,6 @@
 {
   "name": "mcp2-core",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "MCP 2.0 server (Node.js/TypeScript) for token-saving document operations and cross-project SQLite FTS5 memory/knowledge base.",
   "type": "module",
   "engines": {
