@@ -997,7 +997,7 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
     {
       name: "mcp2-core",
       title: "MCP 2.0 Core (Token-Saver Docs & Memory)",
-      version: "0.1.0",
+      version: "0.2.0",
     },
     {
       capabilities: {
