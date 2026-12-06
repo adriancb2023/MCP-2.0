@@ -1280,6 +1280,28 @@ test("token-saver round: UI_DESIGN_STAGES gating, builder-check required rules, 
     const qCreate = qPayload.results.find((r) => r.op === "doc.create");
     assert.equal(qCreate?.captured_memory_ids?.length ?? 0, 0);
 
+    // Patching questions/spec.md via md.section must also skip auto-capture
+    const qPatchRes = await client.callTool({
+      name: "execute",
+      arguments: {
+        workspace_root: ws,
+        ops: [
+          {
+            op: "md.section",
+            path: "@docs/runs/r1/questions/spec.md",
+            section: "Ronda 2",
+            content: "- Question 2?",
+            mode: "upsert",
+            level: 2,
+          },
+        ],
+      },
+    });
+    const qPatchPayload = JSON.parse(String((qPatchRes.content[0] as { text?: string }).text)) as {
+      results: Array<{ op: string; captured_memory_ids?: string[] }>;
+    };
+    assert.equal(qPatchPayload.results[0]?.captured_memory_ids?.length ?? 0, 0);
+
     // 2. ui=true in spec/plan skips design_tokens; ui=true in code-generator includes design_tokens
     const specBundle = JSON.parse(
       String(

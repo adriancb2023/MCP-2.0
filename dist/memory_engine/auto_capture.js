@@ -38,6 +38,10 @@ function buildBoundedExcerpt(raw, maxChars = 4800) {
         return null;
     return clean.length <= maxChars ? clean : `${clean.slice(0, maxChars - 3)}...`;
 }
+function isEphemeralQuestionsDoc(relPath) {
+    const normalized = relPath.replace(/\\/g, "/");
+    return /(?:^|\/)questions\/[^/]+\.md$/i.test(normalized);
+}
 export class AutoCapture {
     memory;
     kb;
@@ -140,6 +144,8 @@ export class AutoCapture {
         return capturedIds;
     }
     captureFileUpdate(opts) {
+        if (isEphemeralQuestionsDoc(opts.relPath))
+            return [];
         const lower = path.basename(opts.relPath).toLowerCase();
         if (lower.endsWith(".yaml") || lower.endsWith(".yml")) {
             const manifestIds = this.captureManifest(opts.workspaceRoot, opts.projectId, opts.relPath);
@@ -221,6 +227,8 @@ export class AutoCapture {
         return [res.id];
     }
     captureMarkdownMap(workspaceRoot, projectId, relPath) {
+        if (isEphemeralQuestionsDoc(relPath))
+            return [];
         const target = resolveSafePath(workspaceRoot, relPath);
         if (!fs.existsSync(target))
             return [];

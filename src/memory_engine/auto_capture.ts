@@ -46,6 +46,11 @@ function buildBoundedExcerpt(raw: string, maxChars = 4800): string | null {
   return clean.length <= maxChars ? clean : `${clean.slice(0, maxChars - 3)}...`;
 }
 
+function isEphemeralQuestionsDoc(relPath: string): boolean {
+  const normalized = relPath.replace(/\\/g, "/");
+  return /(?:^|\/)questions\/[^/]+\.md$/i.test(normalized);
+}
+
 export class AutoCapture {
   constructor(
     private readonly memory: MemoryStore,
@@ -173,6 +178,7 @@ export class AutoCapture {
     projectId: string;
     relPath: string;
   }): string[] {
+    if (isEphemeralQuestionsDoc(opts.relPath)) return [];
     const lower = path.basename(opts.relPath).toLowerCase();
     if (lower.endsWith(".yaml") || lower.endsWith(".yml")) {
       const manifestIds = this.captureManifest(opts.workspaceRoot, opts.projectId, opts.relPath);
@@ -265,6 +271,7 @@ export class AutoCapture {
     projectId: string,
     relPath: string
   ): string[] {
+    if (isEphemeralQuestionsDoc(relPath)) return [];
     const target = resolveSafePath(workspaceRoot, relPath);
     if (!fs.existsSync(target)) return [];
 
