@@ -1044,7 +1044,9 @@ const STAGE_MEMORY_KINDS: Record<string, string[]> = {
   "product-pass": ["business_decision", "structural_decision", "convention"],
   "product-pass-agent": ["business_decision", "structural_decision", "convention"],
   "story-writer": ["business_decision", "structural_decision", "convention"],
-  "design-pass": ["business_decision", "structural_decision", "convention"],
+  "design-pass": ["business_decision", "structural_decision", "convention", "context"],
+  "design-pass-agent": ["business_decision", "structural_decision", "convention", "context"],
+  "application-designer": ["business_decision", "structural_decision", "convention", "context"],
   "arch-pass": ["business_decision", "structural_decision", "convention", "context"],
   "arch-pass-agent": ["business_decision", "structural_decision", "convention", "context"],
   "workspace-scout": ["business_decision", "structural_decision", "convention", "context"],
@@ -1077,6 +1079,9 @@ const REQUIRE_MANDATORY_RULES_STAGES = new Set([
   "product-pass",
   "product-pass-agent",
   "story-writer",
+  "design-pass",
+  "design-pass-agent",
+  "application-designer",
   "arch-pass",
   "arch-pass-agent",
   "workflow-planner",
@@ -1096,8 +1101,16 @@ const REQUIRE_MANDATORY_RULES_STAGES = new Set([
   "ship-agent",
 ]);
 
+const ALWAYS_UI_DESIGN_STAGES = new Set([
+  "design-pass",
+  "design-pass-agent",
+  "application-designer",
+]);
+
 const UI_DESIGN_STAGES = new Set([
   "design-pass",
+  "design-pass-agent",
+  "application-designer",
   "code-generator",
   "implementer",
   "task-reviewer",
@@ -1509,6 +1522,8 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
             "product-pass-agent",
             "story-writer",
             "design-pass",
+            "design-pass-agent",
+            "application-designer",
             "arch-pass",
             "arch-pass-agent",
             "workspace-scout",
@@ -1920,7 +1935,7 @@ export function createMcpServer(ctx: MCP2Context): McpServer {
         }
 
         const includeDesign =
-          stage === "design-pass" || (Boolean(args.ui) && UI_DESIGN_STAGES.has(stage));
+          ALWAYS_UI_DESIGN_STAGES.has(stage) || (Boolean(args.ui) && UI_DESIGN_STAGES.has(stage));
         let designTokens: unknown[] = [];
         if (includeDesign) {
           let dsRes = ctx.searchEngine.search({

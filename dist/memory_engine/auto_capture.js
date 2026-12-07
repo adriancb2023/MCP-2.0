@@ -542,6 +542,101 @@ export class AutoCapture {
                 return capturedIds;
             }
         }
+        if (opts.template === "design") {
+            const v = opts.variables;
+            const rawTitle = String(v.title ?? v.project_name ?? "").trim();
+            const title = rawTitle
+                ? rawTitle.toLowerCase().startsWith("design:")
+                    ? rawTitle
+                    : `Design: ${rawTitle}`
+                : `Design: ${path.basename(opts.relPath, path.extname(opts.relPath))}`;
+            const mode = String(v.mode ?? "").trim();
+            const uiVal = v.ui !== undefined && v.ui !== null ? String(v.ui).trim() : "";
+            const dsSlug = String(v.ds_system_slug ?? "").trim();
+            const lastRun = String(v.last_run ?? "").trim();
+            const flowsSummary = Array.isArray(v.flows)
+                ? v.flows
+                    .slice(0, 12)
+                    .map((raw) => {
+                    if (typeof raw === "string")
+                        return raw.trim();
+                    if (!raw || typeof raw !== "object")
+                        return "";
+                    const f = raw;
+                    const id = String(f.id ?? "").trim();
+                    const name = String(f.name ?? f.title ?? "").trim();
+                    return [id, name].filter(Boolean).join(":");
+                })
+                    .filter(Boolean)
+                    .join("; ")
+                : formatCaptureField("flows", v.flows)?.replace(/^flows:\s*/, "") ?? "";
+            const screensSummary = Array.isArray(v.screens)
+                ? v.screens
+                    .slice(0, 14)
+                    .map((raw) => {
+                    if (typeof raw === "string")
+                        return raw.trim();
+                    if (!raw || typeof raw !== "object")
+                        return "";
+                    const s = raw;
+                    const name = String(s.name ?? s.title ?? "").trim();
+                    const type = String(s.type ?? "").trim();
+                    return [name, type ? `(${type})` : ""].filter(Boolean).join(" ");
+                })
+                    .filter(Boolean)
+                    .join("; ")
+                : formatCaptureField("screens", v.screens)?.replace(/^screens:\s*/, "") ?? "";
+            const mappingsSummary = Array.isArray(v.ds_mappings)
+                ? v.ds_mappings
+                    .slice(0, 14)
+                    .map((raw) => {
+                    if (typeof raw === "string")
+                        return raw.trim();
+                    if (!raw || typeof raw !== "object")
+                        return "";
+                    const m = raw;
+                    const comp = String(m.component ?? m.name ?? "").trim();
+                    const target = String(m.primitive ?? m.ds_ref ?? m.token ?? "").trim();
+                    return comp && target ? `${comp}->${target}` : comp || target;
+                })
+                    .filter(Boolean)
+                    .join("; ")
+                : formatCaptureField("ds_mappings", v.ds_mappings)?.replace(/^ds_mappings:\s*/, "") ?? "";
+            const summary = [
+                mode ? `mode=${mode}` : "",
+                uiVal ? `ui=${uiVal}` : "",
+                dsSlug ? `ds=${dsSlug}` : "",
+                flowsSummary ? `flows=${flowsSummary}` : "",
+            ]
+                .filter(Boolean)
+                .join(" | ") || title;
+            const detailLines = [
+                rawTitle ? `title: ${rawTitle}` : null,
+                mode ? `mode: ${mode}` : null,
+                uiVal ? `ui: ${uiVal}` : null,
+                dsSlug ? `ds_system_slug: ${dsSlug}` : null,
+                flowsSummary ? `flows: ${flowsSummary}` : null,
+                screensSummary ? `screens: ${screensSummary}` : null,
+                mappingsSummary ? `ds_mappings: ${mappingsSummary}` : null,
+                formatCaptureField("a11y", v.a11y),
+            ].filter((x) => Boolean(x));
+            const rawTags = Array.isArray(v.tags) ? v.tags.map((t) => String(t)) : [];
+            const designTags = Array.from(new Set(["design", "ui", lastRun, ...rawTags].filter(Boolean)));
+            const res = this.memory.upsert({
+                projectId: opts.projectId,
+                kind: "structural_decision",
+                title,
+                summary: summary.slice(0, 400),
+                details: detailLines.length > 0 ? detailLines.join("\n").slice(0, 1800) : null,
+                tags: designTags,
+                sourceFiles: [opts.relPath],
+                projectRoot: path.resolve(opts.workspaceRoot),
+            });
+            capturedIds.push(res.id);
+            if (capturedIds.length > 0) {
+                return capturedIds;
+            }
+        }
         const lower = opts.relPath.toLowerCase();
         if (lower.endsWith(".yaml") || lower.endsWith(".yml")) {
             capturedIds.push(...this.captureFileUpdate({

@@ -2192,3 +2192,147 @@ test("factory-review & factory-ship: compact review-issues/changelog auto-captur
     await client.close();
   }
 });
+
+test("factory-design-pass: compact design auto-capture, design-pass-agent/application-designer aliases, required rules & automatic design_tokens", async () => {
+  const ws = makeTempDir("mcp2-design-ws-");
+  const dataDir = makeTempDir("mcp2-design-data-");
+  const dbPath = path.join(dataDir, "memory.db");
+  fs.mkdirSync(path.join(ws, ".factory", "config"), { recursive: true });
+  fs.mkdirSync(path.join(ws, "core", "templates"), { recursive: true });
+  fs.writeFileSync(path.join(ws, ".factory", "config", "mcp.yaml"), "profiles: {}\n", "utf8");
+  fs.writeFileSync(
+    path.join(ws, "core", "templates", "design.md.eta"),
+    "# Design: <%= it.title %>\nMode: <%= it.mode %>\n",
+    "utf8"
+  );
+
+  const settings = loadSettings({ dbPath });
+  const cliJs = path.join(settings.packageRoot, "dist", "cli.js");
+  const client = new Client({ name: "hv2-design-e2e", version: "0.3.1" });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [cliJs, "--transport", "stdio", "--db", dbPath, "--workspace", ws],
+  });
+  await client.connect(transport);
+  try {
+    const execRes = await client.callTool({
+      name: "execute",
+      arguments: {
+        workspace_root: ws,
+        ops: [
+          {
+            op: "rule.upsert",
+            rule_key: "r-design-req",
+            title: "WCAG AA Contrast",
+            instruction: "All interactive components must meet WCAG 2.2 AA contrast.",
+            enforcement: "required",
+            applies_to_harnesses: ["aidlc"],
+          },
+          {
+            op: "memory.upsert",
+            kind: "context",
+            title: "Product flows context",
+            summary: "Onboarding + Billing Portal.",
+          },
+          { op: "design_system.configure", name: "Acme", slug: "acme" },
+          {
+            op: "design_system.upsert",
+            system_slug: "acme",
+            category: "color",
+            title: "Design Surface Token",
+            tokens: { "color.surface": "#F8FAFC" },
+          },
+          {
+            op: "doc.create",
+            template: "design",
+            path: "@docs/design.md",
+            vars: {
+              title: "Billing Portal UI",
+              mode: "greenfield",
+              ui: true,
+              ds_system_slug: "acme",
+              flows: [
+                { id: "F1", name: "Invoice Checkout" },
+                { id: "F2", name: "Subscription Settings" },
+              ],
+              screens: [
+                { name: "CheckoutView", type: "page" },
+                { name: "CardModal", type: "modal" },
+              ],
+              ds_mappings: [
+                { component: "PrimaryButton", primitive: "Button/Primary" },
+                { component: "InvoiceTable", ds_ref: "DataGrid/Compact" },
+              ],
+              a11y: ["WCAG 2.2 AA focus rings", "Keyboard navigation"],
+              last_run: "r-des-1",
+            },
+          },
+        ],
+      },
+    });
+    assert.notEqual(execRes.isError, true);
+    const execPayload = JSON.parse(String((execRes.content[0] as { text?: string }).text)) as {
+      results: Array<{ op: string; captured_memory_ids?: string[] }>;
+    };
+    const desCreate = execPayload.results.find((r) => r.op === "doc.create");
+    assert.equal(desCreate?.captured_memory_ids?.length, 1);
+
+    // stage_bundle(stage="design-pass-agent" | "application-designer") with ui omitted still returns design_tokens + required rules + context + structural_decision
+    for (const stage of ["design-pass-agent", "application-designer"] as const) {
+      const bundle = JSON.parse(
+        String(
+          (
+            (
+              await client.callTool({
+                name: "search",
+                arguments: {
+                  target: "stage_bundle",
+                  stage,
+                  query: "completely unrelated keywords",
+                  workspace_root: ws,
+                },
+              })
+            ).content[0] as { text?: string }
+          ).text
+        )
+      ) as {
+        stage: string;
+        global_rules: Array<{ rule_key: string }>;
+        active_decisions: Array<{ kind: string; title: string; tags?: string[] }>;
+        design_tokens: Array<{ title: string }>;
+      };
+      assert.equal(bundle.stage, stage);
+      assert.ok(bundle.global_rules.some((r) => r.rule_key === "r-design-req"));
+      assert.ok(bundle.design_tokens.some((d) => d.title === "Design Surface Token"));
+      assert.ok(bundle.active_decisions.some((d) => d.kind === "context"));
+      const desMem = bundle.active_decisions.find((d) => d.title === "Design: Billing Portal UI");
+      assert.ok(desMem);
+      assert.equal(desMem?.kind, "structural_decision");
+      assert.ok(desMem?.tags?.includes("design"));
+      assert.ok(desMem?.tags?.includes("ui"));
+      assert.ok(desMem?.tags?.includes("r-des-1"));
+    }
+
+    const fullDes = JSON.parse(
+      String(
+        (
+          (
+            await client.callTool({
+              name: "search",
+              arguments: { target: "memory", query: "Design Billing Portal UI", detail_level: "full", workspace_root: ws },
+            })
+          ).content[0] as { text?: string }
+        ).text
+      )
+    ) as { hits: Array<{ title: string; details?: string }> };
+    const desHit = fullDes.hits.find((h) => h.title === "Design: Billing Portal UI");
+    assert.ok(desHit?.details?.includes("F1:Invoice Checkout"));
+    assert.ok(desHit?.details?.includes("CheckoutView (page)"));
+    assert.ok(desHit?.details?.includes("PrimaryButton->Button/Primary"));
+    assert.ok(desHit?.details?.includes("InvoiceTable->DataGrid/Compact"));
+    assert.ok(desHit?.details?.includes("a11y:"));
+    assert.ok((desHit?.details?.length ?? 0) <= 1800);
+  } finally {
+    await client.close();
+  }
+});
